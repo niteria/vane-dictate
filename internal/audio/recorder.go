@@ -43,7 +43,7 @@ type PipeWireRecorder struct {
 	Binary      string        // default "pw-record"
 }
 
-// Start launches `pw-record` writing raw signed 16-bit little-endian mono PCM to stdout.
+// Start launches `pw-record` writing raw 32-bit float little-endian mono PCM to stdout.
 func (r PipeWireRecorder) Start(ctx context.Context) (Session, error) {
 	sr := r.SampleRate
 	if sr <= 0 {
@@ -59,7 +59,7 @@ func (r PipeWireRecorder) Start(ctx context.Context) (Session, error) {
 	}
 
 	args := []string{
-		"--format", "s16",
+		"--format", "f32",
 		"--rate", fmt.Sprintf("%d", sr),
 		"--channels", "1",
 		"--raw",
@@ -116,8 +116,9 @@ func rmsToLevel(sumSq float64, count int) float32 {
 		return 0
 	}
 	db := 20.0 * math.Log10(rms)
-	// Map [-52 dB, -12 dB] -> [0, 1] so room hum stays quiet and speech pulses nicely.
-	norm := (db + 52.0) / 40.0
+	// Map [-66 dB, -18 dB] -> [0, 1] so quiet raw MEMS array mics animate cleanly
+	// while room floor stays near zero.
+	norm := (db + 66.0) / 48.0
 	if norm < 0 {
 		return 0
 	}
@@ -129,9 +130,9 @@ func rmsToLevel(sumSq float64, count int) float32 {
 
 func (s *pwSession) readLoop(r io.Reader) {
 	defer close(s.done)
-	buf := make([]byte, 2048) // ~64ms at 16 kHz s16le mono
-	var carry byte
-	hasCarry := false
+	buf := make([]byte, 4096) // ~64ms at 16 kHz f32le mono
+	var carry [4]byte
+	carryLen := 0
 
 	for {
 		n, err := r.Read(buf)
@@ -142,20 +143,32 @@ func (s *pwSession) readLoop(r io.Reader) {
 
 			s.mu.Lock()
 			idx := 0
-			if hasCarry {
-				val := int16(binary.LittleEndian.Uint16([]byte{carry, chunk[0]}))
-				f := float32(val) / 32768.0
-				sumSq += float64(f) * float64(f)
-				count++
-				if len(s.samples) < s.maxSamples {
-					s.samples = append(s.samples, f)
+			if carryLen > 0 {
+				need := 4 - carryLen
+				if len(chunk) < need {
+					copy(carry[carryLen:], chunk)
+					carryLen += len(chunk)
+					idx = len(chunk)
+				} else {
+					copy(carry[carryLen:], chunk[:need])
+					idx = need
+					carryLen = 0
+					f := math.Float32frombits(binary.LittleEndian.Uint32(carry[:]))
+					if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+						f = 0
+					}
+					sumSq += float64(f) * float64(f)
+					count++
+					if len(s.samples) < s.maxSamples {
+						s.samples = append(s.samples, f)
+					}
 				}
-				idx = 1
-				hasCarry = false
 			}
-			for ; idx+1 < len(chunk); idx += 2 {
-				val := int16(binary.LittleEndian.Uint16(chunk[idx : idx+2]))
-				f := float32(val) / 32768.0
+			for ; idx+3 < len(chunk); idx += 4 {
+				f := math.Float32frombits(binary.LittleEndian.Uint32(chunk[idx : idx+4]))
+				if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+					f = 0
+				}
 				sumSq += float64(f) * float64(f)
 				count++
 				if len(s.samples) < s.maxSamples {
@@ -163,8 +176,7 @@ func (s *pwSession) readLoop(r io.Reader) {
 				}
 			}
 			if idx < len(chunk) {
-				carry = chunk[idx]
-				hasCarry = true
+				carryLen = copy(carry[:], chunk[idx:])
 			}
 			if count > 0 {
 				lvl := rmsToLevel(sumSq, count)

@@ -13,6 +13,45 @@ const (
 	silenceWindowMS = 100
 )
 
+// PeakAmplitude returns the maximum absolute sample amplitude in samples.
+func PeakAmplitude(samples []float32) float32 {
+	var peak float32
+	for _, s := range samples {
+		if s < 0 {
+			s = -s
+		}
+		if s > peak {
+			peak = s
+		}
+	}
+	return peak
+}
+
+// NormalizeQuietSpeech gently boosts low-gain raw microphone audio (such as
+// unboosted Apple AOP MEMS array mics) toward a healthy 0.25 peak, capped at
+// 16x (+24 dB), while leaving near-digital-zero silence untouched.
+func NormalizeQuietSpeech(samples []float32) []float32 {
+	peak := PeakAmplitude(samples)
+	if peak < 0.00015 || peak >= 0.15 {
+		return samples
+	}
+	gain := float32(0.25) / peak
+	if gain > 16.0 {
+		gain = 16.0
+	}
+	out := make([]float32, len(samples))
+	for i, s := range samples {
+		v := s * gain
+		if v > 1.0 {
+			v = 1.0
+		} else if v < -1.0 {
+			v = -1.0
+		}
+		out[i] = v
+	}
+	return out
+}
+
 // Transcribe runs an arbitrary-length 16 kHz mono float32 utterance through eng,
 // automatically splitting audio longer than eng.MaxBucketSamples() on quiet
 // pauses in the final 25% of each bucket window.
@@ -36,7 +75,7 @@ func Transcribe(eng Engine, samples []float32, req Request) (Result, error) {
 
 	maxBucket := eng.MaxBucketSamples()
 	if maxBucket <= 0 || len(samples) <= maxBucket {
-		return eng.TranscribeBucket(samples, req)
+		return eng.TranscribeBucket(NormalizeQuietSpeech(samples), req)
 	}
 
 	chunks := SplitLongAudio(samples, sr, maxBucket)
@@ -49,7 +88,7 @@ func Transcribe(eng Engine, samples []float32, req Request) (Result, error) {
 		if len(ch) < minSamples {
 			continue
 		}
-		res, err := eng.TranscribeBucket(ch, req)
+		res, err := eng.TranscribeBucket(NormalizeQuietSpeech(ch), req)
 		if err != nil {
 			return Result{}, fmt.Errorf("chunk %d/%d: %w", i+1, len(chunks), err)
 		}

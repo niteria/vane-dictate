@@ -376,12 +376,9 @@ func (d *Daemon) runLevelLoop(ctx context.Context, sess audio.Session) {
 }
 
 func hasSpeechEnergy(samples []float32) bool {
-	for _, s := range samples {
-		if s >= 0.008 || s <= -0.008 {
-			return true
-		}
-	}
-	return false
+	// Keep this threshold far below quiet raw laptop MEMS mics (~0.001-0.01)
+	// so only true digital silence is skipped.
+	return engine.PeakAmplitude(samples) >= 0.00015
 }
 
 func (d *Daemon) runPreviewLoop(ctx context.Context, sess audio.Session) {
@@ -436,15 +433,10 @@ func (d *Daemon) runPreviewLoop(ctx context.Context, sess audio.Session) {
 				continue
 			}
 
-			// Skip redundant ANE passes if the newly arrived tail is pure silence
-			// and we already produced a preview for the preceding speech.
+			// Skip redundant ANE passes only if the newly arrived tail is near-digital
+			// silence, and never mark skipped audio as transcribed for Stop() reuse.
 			if lastSampleCount > 0 && lastSampleCount <= len(samples) && !hasSpeechEnergy(samples[lastSampleCount:]) {
 				lastSampleCount = len(samples)
-				d.mu.Lock()
-				if d.phase == PhaseRecording {
-					d.previewLastSamples = len(samples)
-				}
-				d.mu.Unlock()
 				continue
 			}
 
@@ -462,7 +454,7 @@ func (d *Daemon) runPreviewLoop(ctx context.Context, sess audio.Session) {
 						d.transcribeMu.Unlock()
 						return
 					}
-					res, err := eng.TranscribeBucket(chunks[i], engine.Request{
+					res, err := eng.TranscribeBucket(engine.NormalizeQuietSpeech(chunks[i]), engine.Request{
 						Language: d.cfg.DefaultLang,
 						Task:     d.cfg.DefaultTask,
 					})
@@ -486,7 +478,7 @@ func (d *Daemon) runPreviewLoop(ctx context.Context, sess audio.Session) {
 				d.transcribeMu.Unlock()
 				return
 			}
-			res, err := eng.TranscribeBucket(tail, engine.Request{
+			res, err := eng.TranscribeBucket(engine.NormalizeQuietSpeech(tail), engine.Request{
 				Language: d.cfg.DefaultLang,
 				Task:     d.cfg.DefaultTask,
 			})
@@ -631,9 +623,10 @@ func (d *Daemon) Stop(req RPCRequest) (RPCResponse, error) {
 		totalMS   float64
 		audioSecs float64
 	)
-	const reuseTailSamples = 1920 // 120ms @ 16 kHz
-	canReuse := lang == d.cfg.DefaultLang && lastSamples > 0 && lastSamples <= len(samples) &&
-		(len(samples)-lastSamples <= reuseTailSamples || !hasSpeechEnergy(samples[lastSamples:]))
+	// Reuse the last preview result only when zero new samples arrived since
+	// that exact ANE pass; otherwise always run one crisp final pass so ending
+	// words and soft speech are never clipped.
+	canReuse := lang == d.cfg.DefaultLang && lastSamples > 0 && lastSamples == len(samples)
 
 	if canReuse {
 		text = strings.TrimSpace(lastText)
@@ -661,6 +654,8 @@ func (d *Daemon) Stop(req RPCRequest) (RPCResponse, error) {
 		totalMS = res.TotalMS
 		audioSecs = float64(len(samples)) / 16000.0
 	}
+	d.log.Printf("transcribed %.2fs audio in %.0fms (peak=%.5f, chars=%d, reused=%v)",
+		audioSecs, totalMS, engine.PeakAmplitude(samples), len(text), canReuse)
 
 	if text != "" && !req.PrintOnly {
 		if injErr := d.cfg.Injector.Inject(text); injErr != nil {
