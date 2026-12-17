@@ -53,7 +53,7 @@ type Daemon struct {
 	audioLevel          float32
 	elapsedS            float64
 	previewLockedOffset int
-	previewLockedParts  []string
+	previewLockedText   string
 	previewLastSamples  int
 	previewLastText     string
 	recSess             audio.Session
@@ -406,114 +406,133 @@ func (d *Daemon) runPreviewLoop(ctx context.Context, sess audio.Session) {
 	if sr <= 0 {
 		sr = 16000
 	}
-	// Fire the first preview as soon as ~240ms of speech arrives, then run
-	// back-to-back whenever >=160ms of new audio with speech energy arrives.
-	minInitialSamples := (sr * 240) / 1000
-	minStepSamples := (sr * 160) / 1000
+	// Fire the first preview as soon as ~160ms of speech arrives, then run
+	// back-to-back whenever >=64ms of new audio arrives (driven immediately
+	// by PipeWire read events rather than waiting on a polling ticker).
+	minInitialSamples := (sr * 160) / 1000
+	minStepSamples := (sr * 64) / 1000
 	maxBucket := eng.MaxBucketSamples()
+	overlap := engine.OverlapSamples(sr, maxBucket)
+	minStepBucket := maxBucket / 2
+	if minStepBucket < 1 {
+		minStepBucket = 1
+	}
 	lastSampleCount := 0
 	lockedOffset := 0
-	var lockedParts []string
+	lockedText := ""
 
-	ticker := time.NewTicker(d.cfg.PreviewInterval)
-	defer ticker.Stop()
+	var notifyCh <-chan struct{}
+	var ticker *time.Ticker
+	var tickCh <-chan time.Time
+	if ns, ok := sess.(audio.NotifyingSession); ok {
+		notifyCh = ns.Notify()
+	} else {
+		ticker = time.NewTicker(d.cfg.PreviewInterval)
+		defer ticker.Stop()
+		tickCh = ticker.C
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			n, _, _ := sess.Metrics()
-			if n < minInitialSamples || n-lastSampleCount < minStepSamples {
-				continue
-			}
+		case <-notifyCh:
+		case <-tickCh:
+		}
 
-			samples := sess.Snapshot()
-			if ctx.Err() != nil || len(samples) <= lockedOffset {
-				continue
-			}
+		n, _, _ := sess.Metrics()
+		if n < minInitialSamples || n-lastSampleCount < minStepSamples {
+			continue
+		}
 
-			// Skip redundant ANE passes only if the newly arrived tail is near-digital
-			// silence, and never mark skipped audio as transcribed for Stop() reuse.
-			if lastSampleCount > 0 && lastSampleCount <= len(samples) && !hasSpeechEnergy(samples[lastSampleCount:]) {
-				lastSampleCount = len(samples)
-				continue
-			}
+		samples := sess.Snapshot()
+		if ctx.Err() != nil || len(samples) <= lockedOffset {
+			continue
+		}
 
-			// If the active tail exceeds one ANE bucket, lock completed chunks
-			// so live preview stays a fast single-bucket ANE pass.
-			tail := samples[lockedOffset:]
-			if maxBucket > 0 && len(tail) > maxBucket {
-				chunks := engine.SplitLongAudio(tail, sr, maxBucket)
-				for i := 0; i < len(chunks)-1; i++ {
-					if ctx.Err() != nil {
-						return
-					}
-					d.transcribeMu.Lock()
-					if ctx.Err() != nil {
-						d.transcribeMu.Unlock()
-						return
-					}
-					res, err := eng.TranscribeBucket(engine.NormalizeQuietSpeech(chunks[i]), engine.Request{
-						Language: d.cfg.DefaultLang,
-						Task:     d.cfg.DefaultTask,
-					})
-					d.transcribeMu.Unlock()
-					if err != nil {
-						return
-					}
-					if txt := strings.TrimSpace(res.Text); txt != "" {
-						lockedParts = append(lockedParts, txt)
-					}
-					lockedOffset += len(chunks[i])
+		// Skip redundant ANE passes only if the newly arrived tail is near-digital
+		// silence, and never mark skipped audio as transcribed for Stop() reuse.
+		if lastSampleCount > 0 && lastSampleCount <= len(samples) && !hasSpeechEnergy(samples[lastSampleCount:]) {
+			lastSampleCount = len(samples)
+			continue
+		}
+
+		// If the active tail exceeds one ANE bucket, lock completed windows with
+		// quiet-valley splits + audio overlap + word-level deduplication so live
+		// preview stays a single fast ANE bucket with zero dropped boundary words.
+		tail := samples[lockedOffset:]
+		if maxBucket > 0 && len(tail) > maxBucket {
+			for len(tail) > maxBucket {
+				if ctx.Err() != nil {
+					return
 				}
+				splitRel := engine.FindQuietSplit(tail[:maxBucket], sr, maxBucket)
+				winSamples := tail[:splitRel]
+
+				d.transcribeMu.Lock()
+				if ctx.Err() != nil {
+					d.transcribeMu.Unlock()
+					return
+				}
+				res, err := eng.TranscribeBucket(engine.NormalizeQuietSpeech(winSamples), engine.Request{
+					Language: d.cfg.DefaultLang,
+					Task:     d.cfg.DefaultTask,
+				})
+				d.transcribeMu.Unlock()
+				if err != nil {
+					return
+				}
+				if txt := strings.TrimSpace(res.Text); txt != "" {
+					lockedText = engine.StitchOverlappedText(lockedText, txt)
+				}
+				advance := splitRel - overlap
+				if advance < minStepBucket {
+					advance = minStepBucket
+				}
+				lockedOffset += advance
 				tail = samples[lockedOffset:]
 			}
+		}
 
-			if ctx.Err() != nil {
-				return
-			}
-			d.transcribeMu.Lock()
-			if ctx.Err() != nil {
-				d.transcribeMu.Unlock()
-				return
-			}
-			res, err := eng.TranscribeBucket(engine.NormalizeQuietSpeech(tail), engine.Request{
-				Language: d.cfg.DefaultLang,
-				Task:     d.cfg.DefaultTask,
-			})
+		if ctx.Err() != nil {
+			return
+		}
+		d.transcribeMu.Lock()
+		if ctx.Err() != nil {
 			d.transcribeMu.Unlock()
-			if err != nil || ctx.Err() != nil {
-				continue
-			}
+			return
+		}
+		res, err := eng.TranscribeBucket(engine.NormalizeQuietSpeech(tail), engine.Request{
+			Language: d.cfg.DefaultLang,
+			Task:     d.cfg.DefaultTask,
+		})
+		d.transcribeMu.Unlock()
+		if err != nil || ctx.Err() != nil {
+			continue
+		}
 
-			lastSampleCount = len(samples)
-			parts := append([]string(nil), lockedParts...)
-			if txt := strings.TrimSpace(res.Text); txt != "" {
-				parts = append(parts, txt)
-			}
-			combined := strings.Join(parts, " ")
+		lastSampleCount = len(samples)
+		combined := engine.StitchOverlappedText(lockedText, strings.TrimSpace(res.Text))
 
-			d.mu.Lock()
-			if d.phase == PhaseRecording {
-				changed := d.partialText != combined
-				d.partialText = combined
-				d.previewLockedOffset = lockedOffset
-				d.previewLockedParts = append([]string(nil), lockedParts...)
-				d.previewLastSamples = len(samples)
-				d.previewLastText = combined
-				if res.ResidencyMode != "" {
-					d.engMu.Lock()
-					d.residency = res.ResidencyMode
-					d.engMu.Unlock()
-				}
-				d.mu.Unlock()
-				if changed {
-					d.broadcast()
-				}
-			} else {
-				d.mu.Unlock()
+		d.mu.Lock()
+		if d.phase == PhaseRecording {
+			changed := d.partialText != combined
+			d.partialText = combined
+			d.previewLockedOffset = lockedOffset
+			d.previewLockedText = lockedText
+			d.previewLastSamples = len(samples)
+			d.previewLastText = combined
+			if res.ResidencyMode != "" {
+				d.engMu.Lock()
+				d.residency = res.ResidencyMode
+				d.engMu.Unlock()
 			}
+			d.mu.Unlock()
+			if changed {
+				d.broadcast()
+			}
+		} else {
+			d.mu.Unlock()
 		}
 	}
 }
@@ -551,7 +570,7 @@ func (d *Daemon) Start(ctx context.Context) (RPCResponse, error) {
 	d.audioLevel = 0
 	d.elapsedS = 0
 	d.previewLockedOffset = 0
-	d.previewLockedParts = nil
+	d.previewLockedText = ""
 	d.previewLastSamples = 0
 	d.previewLastText = ""
 	d.lastErr = ""
@@ -613,7 +632,7 @@ func (d *Daemon) Stop(req RPCRequest) (RPCResponse, error) {
 
 	d.mu.Lock()
 	lockedOffset := d.previewLockedOffset
-	lockedParts := append([]string(nil), d.previewLockedParts...)
+	lockedText := d.previewLockedText
 	lastSamples := d.previewLastSamples
 	lastText := d.previewLastText
 	d.mu.Unlock()
@@ -623,20 +642,21 @@ func (d *Daemon) Stop(req RPCRequest) (RPCResponse, error) {
 		totalMS   float64
 		audioSecs float64
 	)
-	// Reuse the last preview result only when zero new samples arrived since
-	// that exact ANE pass; otherwise always run one crisp final pass so ending
-	// words and soft speech are never clipped.
-	canReuse := lang == d.cfg.DefaultLang && lastSamples > 0 && lastSamples == len(samples)
+	// Reuse the last preview result when no new speech arrived since that exact
+	// ANE pass (zero new samples, or <=20ms of digital silence); otherwise run
+	// one crisp final pass on the active tail so ending syllables are never clipped.
+	canReuse := lang == d.cfg.DefaultLang && lastSamples > 0 && lastSamples <= len(samples) &&
+		(lastSamples == len(samples) || (len(samples)-lastSamples <= 320 && !hasSpeechEnergy(samples[lastSamples:])))
 
 	if canReuse {
 		text = strings.TrimSpace(lastText)
 		audioSecs = float64(len(samples)) / 16000.0
 	} else {
 		tail := samples
-		prefix := []string(nil)
+		prefix := ""
 		if lang == d.cfg.DefaultLang && lockedOffset > 0 && lockedOffset <= len(samples) {
 			tail = samples[lockedOffset:]
-			prefix = lockedParts
+			prefix = lockedText
 		}
 		res, err := d.TranscribeSamples(tail, engine.Request{
 			Language: lang,
@@ -646,11 +666,7 @@ func (d *Daemon) Stop(req RPCRequest) (RPCResponse, error) {
 			d.finishWithError(err)
 			return RPCResponse{OK: false, Action: "stop", Error: err.Error(), State: d.State()}, err
 		}
-		parts := append([]string(nil), prefix...)
-		if t := strings.TrimSpace(res.Text); t != "" {
-			parts = append(parts, t)
-		}
-		text = strings.Join(parts, " ")
+		text = engine.StitchOverlappedText(prefix, strings.TrimSpace(res.Text))
 		totalMS = res.TotalMS
 		audioSecs = float64(len(samples)) / 16000.0
 	}
@@ -669,7 +685,7 @@ func (d *Daemon) Stop(req RPCRequest) (RPCResponse, error) {
 	d.audioLevel = 0
 	d.elapsedS = 0
 	d.previewLockedOffset = 0
-	d.previewLockedParts = nil
+	d.previewLockedText = ""
 	d.previewLastSamples = 0
 	d.previewLastText = ""
 	d.lastErr = ""

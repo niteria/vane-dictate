@@ -110,3 +110,74 @@ func TestDetectKind(t *testing.T) {
 		t.Fatalf("DetectKind(moonshine) = (%q, %v)", got, err)
 	}
 }
+
+func TestStitchOverlappedText(t *testing.T) {
+	cases := []struct {
+		name string
+		prev string
+		next string
+		want string
+	}{
+		{
+			name: "multi_word_overlap",
+			prev: "And so my fellow Americans, ask not what your country can do",
+			next: "what your country can do for you, ask what you can do for your country.",
+			want: "And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+		},
+		{
+			name: "clipped_boundary_word_in_prev",
+			prev: "Ask not what your country can d",
+			next: "your country can do for you.",
+			want: "Ask not what your country can do for you.",
+		},
+		{
+			name: "polish_diacritics_overlap",
+			prev: "Dzisiaj sprawdzimy żółć i ćwiczenie głosowe",
+			next: "żółć i ćwiczenie głosowe na nowym jądrze.",
+			want: "Dzisiaj sprawdzimy żółć i ćwiczenie głosowe na nowym jądrze.",
+		},
+		{
+			name: "preserves_mid_sentence_casing_across_overlap",
+			prev: "And so, my fellow Americans, ask not what your country can do",
+			next: "Not what your country can do for you, ask what you can do for your country.",
+			want: "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+		},
+		{
+			name: "no_overlap",
+			prev: "Hello world.",
+			next: "How are you?",
+			want: "Hello world. How are you?",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := StitchOverlappedText(tc.prev, tc.next); got != tc.want {
+				t.Fatalf("StitchOverlappedText(%q, %q) = %q, want %q", tc.prev, tc.next, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSplitLongAudioOverlappedCoversAllWithOverlap(t *testing.T) {
+	const sr = 16000
+	const maxBucket = 5 * sr
+	samples := make([]float32, 11*sr)
+	for i := range samples {
+		samples[i] = 0.2
+	}
+	wins := SplitLongAudioOverlapped(samples, sr, maxBucket)
+	if len(wins) < 3 {
+		t.Fatalf("expected >=3 overlapped windows for 11s audio on 5s bucket, got %d (%+v)", len(wins), wins)
+	}
+	if wins[0].Start != 0 || wins[len(wins)-1].End != len(samples) {
+		t.Fatalf("windows do not span full audio: %+v", wins)
+	}
+	for i, w := range wins {
+		if w.End-w.Start > maxBucket || w.End <= w.Start {
+			t.Fatalf("window[%d] invalid size: %+v", i, w)
+		}
+		if i > 0 && w.Start >= wins[i-1].End {
+			t.Fatalf("window[%d] %+v does not overlap previous %+v", i, w, wins[i-1])
+		}
+	}
+}

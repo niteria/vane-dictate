@@ -6,9 +6,15 @@ package inject
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -83,14 +89,31 @@ func (w WaylandInjector) Inject(text string) error {
 }
 
 func (w WaylandInjector) injectUniversal(text string) error {
-	var prevClip []byte
-	var hadPrev bool
+	var (
+		prevClip []byte
+		hadPrev  bool
+		shortcut string
+		winErr   error
+		wg       sync.WaitGroup
+	)
+
+	// Run clipboard backup and active-window class lookup concurrently before wl-copy.
 	if w.PreserveClip {
-		if out, err := exec.Command("wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8").Output(); err == nil {
-			prevClip = out
-			hadPrev = true
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if out, err := exec.Command("wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8").Output(); err == nil {
+				prevClip = out
+				hadPrev = true
+			}
+		}()
 	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		shortcut, winErr = hyprlandPasteShortcut()
+	}()
+	wg.Wait()
 
 	if err := wlCopy(text); err != nil {
 		// Fall back to wtype if wl-copy is missing.
@@ -102,12 +125,16 @@ func (w WaylandInjector) injectUniversal(text string) error {
 
 	settle := w.PasteSettleDelay
 	if settle <= 0 {
-		settle = 50 * time.Millisecond
+		settle = 15 * time.Millisecond
 	}
 	time.Sleep(settle)
 
-	if err := hyprlandPaste(); err != nil {
-		// Fallback to wtype Ctrl+V / Shift+Insert when Hyprland isn't available.
+	pasteErr := winErr
+	if pasteErr == nil {
+		pasteErr = hyprlandDispatchShortcut(shortcut)
+	}
+	if pasteErr != nil {
+		// Fallback to wtype Shift+Insert when Hyprland isn't available.
 		_ = exec.Command("wtype", "-M", "shift", "-k", "Insert", "-m", "shift").Run()
 	}
 
@@ -134,21 +161,67 @@ func wlCopyBytes(b []byte) error {
 	return cmd.Run()
 }
 
-func hyprlandPaste() error {
-	out, err := exec.Command("hyprctl", "activewindow", "-j").Output()
+func hyprlandSocketPath() string {
+	sig := os.Getenv("HYPRLAND_INSTANCE_SIGNATURE")
+	if sig == "" {
+		return ""
+	}
+	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
+		p := filepath.Join(xdg, "hypr", sig, ".socket.sock")
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	p := filepath.Join("/tmp/hypr", sig, ".socket.sock")
+	if _, err := os.Stat(p); err == nil {
+		return p
+	}
+	return ""
+}
+
+func hyprlandSocketCommand(cmd string) ([]byte, error) {
+	sock := hyprlandSocketPath()
+	if sock == "" {
+		return nil, errors.New("hyprland socket unavailable")
+	}
+	conn, err := net.DialTimeout("unix", sock, 250*time.Millisecond)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+	if _, err := io.WriteString(conn, cmd); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(conn)
+}
+
+func hyprlandPasteShortcut() (string, error) {
+	out, err := hyprlandSocketCommand("j/activewindow")
+	if err != nil {
+		out, err = exec.Command("hyprctl", "activewindow", "-j").Output()
+		if err != nil {
+			return "", err
+		}
 	}
 	var win struct {
 		Class        string `json:"class"`
 		InitialClass string `json:"initialClass"`
 	}
 	if err := json.Unmarshal(out, &win); err != nil {
-		return err
+		return "", err
 	}
-	shortcut := "CTRL, V, activewindow"
 	if IsTerminalClass(win.Class) || IsTerminalClass(win.InitialClass) {
-		shortcut = "CTRL SHIFT, V, activewindow"
+		return "CTRL SHIFT, V, activewindow", nil
+	}
+	return "CTRL, V, activewindow", nil
+}
+
+func hyprlandDispatchShortcut(shortcut string) error {
+	if out, err := hyprlandSocketCommand("dispatch sendshortcut " + shortcut); err == nil {
+		if strings.TrimSpace(string(out)) == "ok" {
+			return nil
+		}
 	}
 	return exec.Command("hyprctl", "dispatch", "sendshortcut", shortcut).Run()
 }

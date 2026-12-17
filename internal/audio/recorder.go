@@ -29,6 +29,12 @@ type Session interface {
 	Cancel() error
 }
 
+// NotifyingSession is optionally implemented by Session implementations that
+// signal on a channel whenever fresh audio samples are appended.
+type NotifyingSession interface {
+	Notify() <-chan struct{}
+}
+
 // Recorder starts on-demand microphone capture sessions.
 type Recorder interface {
 	Start(ctx context.Context) (Session, error)
@@ -39,6 +45,7 @@ type Recorder interface {
 type PipeWireRecorder struct {
 	SampleRate  int           // default 16000
 	Target      string        // optional PipeWire target node name (empty = default source)
+	Latency     time.Duration // PipeWire target quantum/latency (default 15ms)
 	MaxDuration time.Duration // safety cap (default 120s)
 	Binary      string        // default "pw-record"
 }
@@ -53,6 +60,10 @@ func (r PipeWireRecorder) Start(ctx context.Context) (Session, error) {
 	if maxDur <= 0 {
 		maxDur = 120 * time.Second
 	}
+	latency := r.Latency
+	if latency <= 0 {
+		latency = 15 * time.Millisecond
+	}
 	bin := r.Binary
 	if bin == "" {
 		bin = "pw-record"
@@ -62,6 +73,7 @@ func (r PipeWireRecorder) Start(ctx context.Context) (Session, error) {
 		"--format", "f32",
 		"--rate", fmt.Sprintf("%d", sr),
 		"--channels", "1",
+		"--latency", fmt.Sprintf("%dms", max(1, int(latency/time.Millisecond))),
 		"--raw",
 	}
 	if r.Target != "" {
@@ -87,6 +99,7 @@ func (r PipeWireRecorder) Start(ctx context.Context) (Session, error) {
 		cancel:     cancel,
 		maxSamples: maxSamples,
 		startedAt:  time.Now(),
+		notify:     make(chan struct{}, 1),
 		done:       make(chan struct{}),
 	}
 	go sess.readLoop(stdout)
@@ -98,6 +111,7 @@ type pwSession struct {
 	cancel     context.CancelFunc
 	maxSamples int
 	startedAt  time.Time
+	notify     chan struct{}
 
 	mu      sync.Mutex
 	samples []float32
@@ -105,6 +119,10 @@ type pwSession struct {
 	readErr error
 	stopped bool
 	done    chan struct{}
+}
+
+func (s *pwSession) Notify() <-chan struct{} {
+	return s.notify
 }
 
 func rmsToLevel(sumSq float64, count int) float32 {
@@ -130,7 +148,7 @@ func rmsToLevel(sumSq float64, count int) float32 {
 
 func (s *pwSession) readLoop(r io.Reader) {
 	defer close(s.done)
-	buf := make([]byte, 4096) // ~64ms at 16 kHz f32le mono
+	buf := make([]byte, 1024) // ~16ms at 16 kHz f32le mono
 	var carry [4]byte
 	carryLen := 0
 
@@ -188,6 +206,12 @@ func (s *pwSession) readLoop(r io.Reader) {
 				}
 			}
 			s.mu.Unlock()
+			if count > 0 {
+				select {
+				case s.notify <- struct{}{}:
+				default:
+				}
+			}
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
@@ -214,21 +238,6 @@ func (s *pwSession) Snapshot() []float32 {
 	return out
 }
 
-func (s *pwSession) terminate() {
-	if s.cmd.Process != nil {
-		// SIGINT lets pw-record flush its final PipeWire quantum cleanly.
-		_ = s.cmd.Process.Signal(syscall.SIGINT)
-	}
-	select {
-	case <-s.done:
-	case <-time.After(1500 * time.Millisecond):
-		s.cancel()
-		<-s.done
-	}
-	_ = s.cmd.Wait()
-	s.cancel()
-}
-
 func (s *pwSession) Stop() ([]float32, error) {
 	s.mu.Lock()
 	if s.stopped {
@@ -238,12 +247,39 @@ func (s *pwSession) Stop() ([]float32, error) {
 	s.stopped = true
 	s.mu.Unlock()
 
-	s.terminate()
+	if s.cmd.Process != nil {
+		// SIGINT lets pw-record flush its final PipeWire quantum (~15ms).
+		_ = s.cmd.Process.Signal(syscall.SIGINT)
+	}
+	exited := false
+	select {
+	case <-s.done:
+		exited = true
+	case <-time.After(35 * time.Millisecond):
+		// Snapshot immediately after a crisp 35ms flush window and finish
+		// reaping pw-record asynchronously so Stop() never blocks on exit.
+	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	out := make([]float32, len(s.samples))
 	copy(out, s.samples)
+	s.mu.Unlock()
+
+	if exited {
+		_ = s.cmd.Wait()
+		s.cancel()
+	} else {
+		go func() {
+			select {
+			case <-s.done:
+			case <-time.After(1500 * time.Millisecond):
+				s.cancel()
+				<-s.done
+			}
+			_ = s.cmd.Wait()
+			s.cancel()
+		}()
+	}
 	return out, nil
 }
 
