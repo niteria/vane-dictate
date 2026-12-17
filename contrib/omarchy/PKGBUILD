@@ -6,23 +6,27 @@ pkgdesc='Local Apple Neural Engine voice dictation daemon and Omarchy backend po
 arch=('aarch64')
 url='https://github.com/niteria/vane-dictate'
 license=('MIT')
-depends=('pipewire' 'wl-clipboard' 'jq')
+depends=('pipewire' 'wl-clipboard' 'jq' 'gtk3' 'gtk-layer-shell')
 optdepends=(
   'wtype: fallback Wayland typing injection'
   'playerctl: pause/resume MPRIS media while dictating'
 )
-makedepends=('go')
+makedepends=('go' 'pkgconf' 'gcc')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
 build() {
   cd "$pkgname-$pkgver"
   CGO_ENABLED=0 go build -trimpath -o vane-dictate ./cmd/vane-dictate
+  gcc -O2 -Wall -Wextra cmd/vane-dictate-overlay/main.c \
+    $(pkg-config --cflags --libs gtk+-3.0 gtk-layer-shell-0) -lm \
+    -o vane-dictate-overlay
 }
 
 package() {
   cd "$pkgname-$pkgver"
   install -Dm755 vane-dictate "$pkgdir/usr/bin/vane-dictate"
+  install -Dm755 vane-dictate-overlay "$pkgdir/usr/bin/vane-dictate-overlay"
   install -Dm644 contrib/omarchy/systemd/vane-dictate.service \
     "$pkgdir/usr/lib/systemd/user/vane-dictate.service"
   install -Dm755 contrib/omarchy/bin/omarchy-dictation-vane \

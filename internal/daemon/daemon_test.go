@@ -68,6 +68,10 @@ type mockSession struct {
 	samples []float32
 }
 
+func (s *mockSession) Metrics() (int, float32, time.Duration) {
+	return len(s.samples), 0.65, 500 * time.Millisecond
+}
+func (s *mockSession) Snapshot() []float32      { return append([]float32(nil), s.samples...) }
 func (s *mockSession) Stop() ([]float32, error) { return s.samples, nil }
 func (s *mockSession) Cancel() error            { return nil }
 
@@ -118,12 +122,15 @@ func TestDaemonToggleIdleUnloadAndWatch(t *testing.T) {
 	inj := &mockInjector{}
 
 	d, err := New(Config{
-		SocketPath: sock,
-		StatePath:  statePath,
-		IdleUnload: 120 * time.Millisecond,
-		Logger:     log.New(io.Discard, "", 0),
-		Recorder:   &mockRecorder{samples: make([]float32, 16000)},
-		Injector:   inj,
+		SocketPath:      sock,
+		StatePath:       statePath,
+		IdleUnload:      120 * time.Millisecond,
+		LivePreview:     true,
+		PreviewInterval: 20 * time.Millisecond,
+		LevelInterval:   15 * time.Millisecond,
+		Logger:          log.New(io.Discard, "", 0),
+		Recorder:        &mockRecorder{samples: make([]float32, 16000)},
+		Injector:        inj,
 		Loader: func() (engine.Engine, error) {
 			loads.Add(1)
 			time.Sleep(15 * time.Millisecond)
@@ -168,6 +175,22 @@ func TestDaemonToggleIdleUnloadAndWatch(t *testing.T) {
 	resp, err := Send(sock, RPCRequest{Action: "toggle"})
 	if err != nil || !resp.OK || resp.State.Phase != PhaseRecording {
 		t.Fatalf("toggle start = (%+v, %v)", resp, err)
+	}
+
+	// Wait briefly for live preview loop to populate partial_text + audio_level.
+	previewDeadline := time.Now().Add(1 * time.Second)
+	gotPartial := false
+	for time.Now().Before(previewDeadline) {
+		st, err := Send(sock, RPCRequest{Action: "status"})
+		if err == nil && st.State.PartialText == "Cześć świat" && st.State.AudioLevel > 0 {
+			gotPartial = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !gotPartial {
+		st, _ := Send(sock, RPCRequest{Action: "status"})
+		t.Fatalf("expected live preview partial_text and audio_level while recording, got %+v", st.State)
 	}
 
 	// Toggle -> stops recording, transcribes, injects Polish UTF-8 text.

@@ -32,6 +32,11 @@
           nativeBuildInputs = [
             pkgs.go
             pkgs.makeWrapper
+            pkgs.pkg-config
+          ];
+          buildInputs = [
+            pkgs.gtk3
+            pkgs.gtk-layer-shell
           ];
           dontConfigure = true;
 
@@ -47,12 +52,16 @@
             sed -i "s|=> ../vane-v2|=> $TMPDIR/vane-src|" go.mod
 
             CGO_ENABLED=0 go build -trimpath -o vane-dictate ./cmd/vane-dictate
+            $CC -O2 -Wall -Wextra cmd/vane-dictate-overlay/main.c \
+              $(pkg-config --cflags --libs gtk+-3.0 gtk-layer-shell-0) -lm \
+              -o vane-dictate-overlay
             runHook postBuild
           '';
 
           installPhase = ''
             runHook preInstall
             install -Dm755 vane-dictate "$out/bin/vane-dictate"
+            install -Dm755 vane-dictate-overlay "$out/bin/vane-dictate-overlay"
             wrapProgram "$out/bin/vane-dictate" \
               --prefix PATH : "${
                 pkgs.lib.makeBinPath [
@@ -157,6 +166,7 @@
           ]
           ++ lib.optionals cfg.preload [ "--preload" ]
           ++ lib.optionals cfg.pauseMedia [ "--pause-media" ]
+          ++ lib.optionals (!cfg.livePreview) [ "--live-preview=false" ]
           ++ lib.optionals (!cfg.preserveClipboard) [ "--preserve-clipboard=false" ]
           ++ lib.optionals (cfg.language != "") [
             "--lang"
@@ -226,6 +236,16 @@
               default = false;
               description = "Pause active MPRIS media players while recording.";
             };
+            livePreview = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = "Run periodic ANE partial transcription while recording for live HUD preview.";
+            };
+            overlay.enable = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = "Run the floating Wayland layer-shell live-preview HUD overlay.";
+            };
             httpAddr = lib.mkOption {
               type = lib.types.str;
               default = "";
@@ -256,6 +276,25 @@
                 RestartSec = 2;
                 KillMode = "control-group";
                 TimeoutStopSec = 10;
+              };
+              Install = {
+                WantedBy = [ "graphical-session.target" ];
+              };
+            };
+            systemd.user.services.vane-dictate-overlay = lib.mkIf cfg.overlay.enable {
+              Unit = {
+                Description = "Vane ANE dictation live-preview Wayland overlay";
+                After = [
+                  "graphical-session.target"
+                  "vane-dictate.service"
+                ];
+                PartOf = [ "graphical-session.target" ];
+              };
+              Service = {
+                ExecStart = "${pkg}/bin/vane-dictate-overlay";
+                Restart = "on-failure";
+                RestartSec = 2;
+                KillMode = "control-group";
               };
               Install = {
                 WantedBy = [ "graphical-session.target" ];

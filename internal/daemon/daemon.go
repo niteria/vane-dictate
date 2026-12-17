@@ -21,23 +21,27 @@ import (
 
 // Config configures a Daemon instance.
 type Config struct {
-	SocketPath  string
-	StatePath   string
-	HTTPAddr    string
-	APIKey      string
-	DefaultLang string
-	DefaultTask string
-	Preload     bool
-	IdleUnload  time.Duration // 0 disables idle auto-unload
-	PauseMedia  bool
-	Loader      engine.Loader
-	Recorder    audio.Recorder
-	Injector    inject.Injector
-	Logger      *log.Logger
+	SocketPath      string
+	StatePath       string
+	HTTPAddr        string
+	APIKey          string
+	DefaultLang     string
+	DefaultTask     string
+	Preload         bool
+	IdleUnload      time.Duration // 0 disables idle auto-unload
+	PauseMedia      bool
+	LivePreview     bool
+	PreviewInterval time.Duration // default 650ms
+	LevelInterval   time.Duration // default 60ms
+	Loader          engine.Loader
+	Recorder        audio.Recorder
+	Injector        inject.Injector
+	Logger          *log.Logger
 }
 
 // Daemon coordinates microphone recording, lazy/warm ANE model lifecycle,
-// Wayland text injection, Waybar state broadcasts, and optional HTTP transcription.
+// live streaming preview, Wayland text injection, Waybar state broadcasts,
+// and optional HTTP transcription.
 type Daemon struct {
 	cfg Config
 	log *log.Logger
@@ -45,7 +49,12 @@ type Daemon struct {
 	mu           sync.Mutex
 	phase        Phase
 	lastErr      string
+	partialText  string
+	audioLevel   float32
+	elapsedS     float64
 	recSess      audio.Session
+	recCancel    context.CancelFunc
+	recWG        sync.WaitGroup
 	mediaPauser  audio.MediaPauser
 	transcribing bool
 	subscribers  map[chan StateSnapshot]struct{}
@@ -82,6 +91,12 @@ func New(cfg Config) (*Daemon, error) {
 	if cfg.StatePath == "" {
 		cfg.StatePath = DefaultStatePath()
 	}
+	if cfg.PreviewInterval <= 0 {
+		cfg.PreviewInterval = 650 * time.Millisecond
+	}
+	if cfg.LevelInterval <= 0 {
+		cfg.LevelInterval = 60 * time.Millisecond
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = log.New(os.Stderr, "vane-dictate: ", log.LstdFlags)
@@ -100,6 +115,9 @@ func (d *Daemon) State() StateSnapshot {
 	d.mu.Lock()
 	phase := d.phase
 	lastErr := d.lastErr
+	partial := d.partialText
+	level := d.audioLevel
+	elapsed := d.elapsedS
 	d.mu.Unlock()
 
 	d.engMu.Lock()
@@ -117,20 +135,19 @@ func (d *Daemon) State() StateSnapshot {
 		ModelName:     name,
 		ModelKind:     kind,
 		ResidencyMode: residency,
+		PartialText:   partial,
+		AudioLevel:    level,
+		ElapsedS:      elapsed,
 		LastError:     lastErr,
 	}
 }
 
-func (d *Daemon) broadcast() {
-	snap := d.State()
-	d.writeStateFile(snap)
-
+func (d *Daemon) fanout(snap StateSnapshot) {
 	d.mu.Lock()
 	for ch := range d.subscribers {
 		select {
 		case ch <- snap:
 		default:
-			// Drop oldest unread snapshot so a slow subscriber never blocks the daemon.
 			select {
 			case <-ch:
 			default:
@@ -142,6 +159,19 @@ func (d *Daemon) broadcast() {
 		}
 	}
 	d.mu.Unlock()
+}
+
+// broadcast writes state.json atomically and pushes to all watch subscribers.
+func (d *Daemon) broadcast() {
+	snap := d.State()
+	d.writeStateFile(snap)
+	d.fanout(snap)
+}
+
+// broadcastLive pushes high-frequency audio level/timer updates to watch
+// subscribers without touching state.json on disk.
+func (d *Daemon) broadcastLive() {
+	d.fanout(d.State())
 }
 
 func (d *Daemon) writeStateFile(snap StateSnapshot) {
@@ -164,7 +194,7 @@ func (d *Daemon) writeStateFile(snap StateSnapshot) {
 }
 
 func (d *Daemon) subscribe() (chan StateSnapshot, func()) {
-	ch := make(chan StateSnapshot, 8)
+	ch := make(chan StateSnapshot, 16)
 	d.mu.Lock()
 	d.subscribers[ch] = struct{}{}
 	d.mu.Unlock()
@@ -249,11 +279,9 @@ func (d *Daemon) ensureEngine() (engine.Engine, error) {
 // Unload closes the resident ANE engine (releasing all /dev/accel/accel0 FDs
 // and pinned DMA surfaces). Safe to call on idle timeout or before deep sleep.
 func (d *Daemon) Unload() error {
-	// Wait for any in-flight transcription to finish so we never close under ANE execution.
 	d.transcribeMu.Lock()
 	defer d.transcribeMu.Unlock()
 
-	// Also wait for any in-flight load to finish cleanly before closing.
 	d.engMu.Lock()
 	done := d.loadDone
 	loading := d.loading
@@ -267,7 +295,6 @@ func (d *Daemon) Unload() error {
 		d.idleTimer.Stop()
 		d.idleTimer = nil
 	}
-	// Do not unload if a recording is actively in progress.
 	if d.phase == PhaseRecording {
 		d.mu.Unlock()
 		return nil
@@ -314,7 +341,154 @@ func (d *Daemon) resetIdleTimer() {
 	})
 }
 
-// Start begins microphone capture and warms the ANE model concurrently in the background.
+func (d *Daemon) runLevelLoop(ctx context.Context, sess audio.Session) {
+	ticker := time.NewTicker(d.cfg.LevelInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_, lvl, elapsed := sess.Metrics()
+			d.mu.Lock()
+			if d.phase != PhaseRecording {
+				d.mu.Unlock()
+				return
+			}
+			d.audioLevel = lvl
+			d.elapsedS = elapsed.Seconds()
+			d.mu.Unlock()
+			d.broadcastLive()
+		}
+	}
+}
+
+func (d *Daemon) runPreviewLoop(ctx context.Context, sess audio.Session) {
+	// Wait until the ANE engine is loaded (or recording ends early).
+	loadCh := make(chan engine.Engine, 1)
+	go func() {
+		if eng, err := d.ensureEngine(); err == nil {
+			loadCh <- eng
+		} else {
+			loadCh <- nil
+		}
+	}()
+
+	var eng engine.Engine
+	select {
+	case <-ctx.Done():
+		return
+	case eng = <-loadCh:
+		if eng == nil {
+			return
+		}
+	}
+
+	sr := eng.SampleRate()
+	if sr <= 0 {
+		sr = 16000
+	}
+	minStepSamples := sr / 3 // ~330ms of new audio before running another preview pass
+	maxBucket := eng.MaxBucketSamples()
+	lastSampleCount := 0
+	lockedOffset := 0
+	var lockedParts []string
+
+	ticker := time.NewTicker(d.cfg.PreviewInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			n, _, _ := sess.Metrics()
+			if n-lastSampleCount < minStepSamples || n < int(float64(sr)*0.35) {
+				continue
+			}
+
+			samples := sess.Snapshot()
+			if ctx.Err() != nil || len(samples) <= lockedOffset {
+				continue
+			}
+
+			// If the active tail exceeds one ANE bucket, lock completed chunks
+			// so live preview stays a fast single-bucket ANE pass (~500ms).
+			tail := samples[lockedOffset:]
+			if maxBucket > 0 && len(tail) > maxBucket {
+				chunks := engine.SplitLongAudio(tail, sr, maxBucket)
+				for i := 0; i < len(chunks)-1; i++ {
+					if ctx.Err() != nil {
+						return
+					}
+					d.transcribeMu.Lock()
+					if ctx.Err() != nil {
+						d.transcribeMu.Unlock()
+						return
+					}
+					res, err := eng.TranscribeBucket(chunks[i], engine.Request{
+						Language: d.cfg.DefaultLang,
+						Task:     d.cfg.DefaultTask,
+					})
+					d.transcribeMu.Unlock()
+					if err != nil {
+						return
+					}
+					if txt := strings.TrimSpace(res.Text); txt != "" {
+						lockedParts = append(lockedParts, txt)
+					}
+					lockedOffset += len(chunks[i])
+				}
+				tail = samples[lockedOffset:]
+			}
+
+			if ctx.Err() != nil {
+				return
+			}
+			d.transcribeMu.Lock()
+			if ctx.Err() != nil {
+				d.transcribeMu.Unlock()
+				return
+			}
+			res, err := eng.TranscribeBucket(tail, engine.Request{
+				Language: d.cfg.DefaultLang,
+				Task:     d.cfg.DefaultTask,
+			})
+			d.transcribeMu.Unlock()
+			if err != nil || ctx.Err() != nil {
+				continue
+			}
+
+			lastSampleCount = len(samples)
+			parts := append([]string(nil), lockedParts...)
+			if txt := strings.TrimSpace(res.Text); txt != "" {
+				parts = append(parts, txt)
+			}
+			combined := strings.Join(parts, " ")
+
+			d.mu.Lock()
+			if d.phase == PhaseRecording {
+				changed := d.partialText != combined
+				d.partialText = combined
+				if res.ResidencyMode != "" {
+					d.engMu.Lock()
+					d.residency = res.ResidencyMode
+					d.engMu.Unlock()
+				}
+				d.mu.Unlock()
+				if changed {
+					d.broadcast()
+				}
+			} else {
+				d.mu.Unlock()
+			}
+		}
+	}
+}
+
+// Start begins microphone capture, warms the ANE model concurrently, and starts
+// live mic level + streaming preview loops.
 func (d *Daemon) Start(ctx context.Context) (RPCResponse, error) {
 	d.mu.Lock()
 	if d.phase == PhaseRecording {
@@ -338,18 +512,36 @@ func (d *Daemon) Start(ctx context.Context) (RPCResponse, error) {
 		d.broadcast()
 		return RPCResponse{OK: false, Action: "start", Error: err.Error(), State: d.State()}, err
 	}
+	recCtx, recCancel := context.WithCancel(ctx)
 	d.recSess = sess
+	d.recCancel = recCancel
 	d.phase = PhaseRecording
+	d.partialText = ""
+	d.audioLevel = 0
+	d.elapsedS = 0
 	d.lastErr = ""
+	d.recWG.Add(1)
+	go func() {
+		defer d.recWG.Done()
+		d.runLevelLoop(recCtx, sess)
+	}()
+	if d.cfg.LivePreview {
+		d.recWG.Add(1)
+		go func() {
+			defer d.recWG.Done()
+			d.runPreviewLoop(recCtx, sess)
+		}()
+	}
 	d.mu.Unlock()
 
-	// Warm ANE chains concurrently while the user speaks!
+	// Warm ANE chains concurrently while the user speaks.
 	d.startWarmup()
 	d.broadcast()
 	return RPCResponse{OK: true, Action: "start", State: d.State()}, nil
 }
 
-// Stop ends recording, runs ANE transcription, and optionally injects the text.
+// Stop ends recording, runs the final exact ANE transcription, and optionally
+// injects the text.
 func (d *Daemon) Stop(req RPCRequest) (RPCResponse, error) {
 	d.mu.Lock()
 	if d.phase != PhaseRecording || d.recSess == nil {
@@ -357,15 +549,23 @@ func (d *Daemon) Stop(req RPCRequest) (RPCResponse, error) {
 		return RPCResponse{OK: true, Action: "stop", NoSpeech: true, State: d.State()}, nil
 	}
 	sess := d.recSess
+	recCancel := d.recCancel
 	d.recSess = nil
+	d.recCancel = nil
 	d.phase = PhaseTranscribing
+	d.audioLevel = 0
 	d.transcribing = true
 	d.mu.Unlock()
 
+	if recCancel != nil {
+		recCancel()
+	}
 	d.broadcast()
 
 	samples, stopErr := sess.Stop()
 	d.mediaPauser.Resume()
+	d.recWG.Wait()
+
 	if stopErr != nil {
 		d.finishWithError(stopErr)
 		return RPCResponse{OK: false, Action: "stop", Error: stopErr.Error(), State: d.State()}, stopErr
@@ -393,6 +593,9 @@ func (d *Daemon) Stop(req RPCRequest) (RPCResponse, error) {
 
 	d.mu.Lock()
 	d.phase = PhaseIdle
+	d.partialText = ""
+	d.audioLevel = 0
+	d.elapsedS = 0
 	d.lastErr = ""
 	d.transcribing = false
 	d.mu.Unlock()
@@ -415,15 +618,24 @@ func (d *Daemon) Stop(req RPCRequest) (RPCResponse, error) {
 func (d *Daemon) Cancel() RPCResponse {
 	d.mu.Lock()
 	sess := d.recSess
+	recCancel := d.recCancel
 	d.recSess = nil
+	d.recCancel = nil
 	if d.phase == PhaseRecording {
 		d.phase = PhaseIdle
+		d.partialText = ""
+		d.audioLevel = 0
+		d.elapsedS = 0
 	}
 	d.mu.Unlock()
 
+	if recCancel != nil {
+		recCancel()
+	}
 	if sess != nil {
 		_ = sess.Cancel()
 		d.mediaPauser.Resume()
+		d.recWG.Wait()
 		d.broadcast()
 		d.resetIdleTimer()
 	}
@@ -468,6 +680,9 @@ func (d *Daemon) finishWithError(err error) {
 	d.mu.Lock()
 	d.phase = PhaseError
 	d.lastErr = err.Error()
+	d.partialText = ""
+	d.audioLevel = 0
+	d.elapsedS = 0
 	d.transcribing = false
 	d.mu.Unlock()
 	d.broadcast()
@@ -496,12 +711,18 @@ func (d *Daemon) Serve(ctx context.Context) error {
 			d.idleTimer.Stop()
 		}
 		sess := d.recSess
+		recCancel := d.recCancel
 		d.recSess = nil
+		d.recCancel = nil
 		d.mu.Unlock()
+		if recCancel != nil {
+			recCancel()
+		}
 		if sess != nil {
 			_ = sess.Cancel()
 			d.mediaPauser.Resume()
 		}
+		d.recWG.Wait()
 		_ = d.Unload()
 		_ = ln.Close()
 		_ = os.Remove(d.cfg.SocketPath)

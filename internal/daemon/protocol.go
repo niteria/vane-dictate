@@ -1,7 +1,7 @@
 // Package daemon implements the persistent vane-dictate user service:
 // Unix socket IPC, on-demand PipeWire recording, background ANE model warm-up,
-// idle/sleep unloading, Waybar streaming status, and an optional OpenAI-compatible
-// /v1/audio/transcriptions HTTP server.
+// live streaming preview, idle/sleep unloading, Waybar streaming status, and
+// an optional OpenAI-compatible /v1/audio/transcriptions HTTP server.
 package daemon
 
 import (
@@ -42,13 +42,16 @@ type RPCResponse struct {
 
 // StateSnapshot describes the daemon's current observable state.
 type StateSnapshot struct {
-	Phase         Phase  `json:"phase"`
-	ModelLoaded   bool   `json:"model_loaded"`
-	ModelLoading  bool   `json:"model_loading,omitempty"`
-	ModelName     string `json:"model_name,omitempty"`
-	ModelKind     string `json:"model_kind,omitempty"`
-	ResidencyMode string `json:"residency_mode,omitempty"`
-	LastError     string `json:"last_error,omitempty"`
+	Phase         Phase   `json:"phase"`
+	ModelLoaded   bool    `json:"model_loaded"`
+	ModelLoading  bool    `json:"model_loading,omitempty"`
+	ModelName     string  `json:"model_name,omitempty"`
+	ModelKind     string  `json:"model_kind,omitempty"`
+	ResidencyMode string  `json:"residency_mode,omitempty"`
+	PartialText   string  `json:"partial_text,omitempty"`
+	AudioLevel    float32 `json:"audio_level,omitempty"`
+	ElapsedS      float64 `json:"elapsed_s,omitempty"`
+	LastError     string  `json:"last_error,omitempty"`
 }
 
 // WaybarMessage matches Waybar's custom module JSON schema.
@@ -74,10 +77,15 @@ func (s StateSnapshot) ToWaybar() WaybarMessage {
 
 	switch s.Phase {
 	case PhaseRecording:
+		secs := int(s.ElapsedS)
+		tooltip := fmt.Sprintf("Dictating (%s, %s)\nClick or press hotkey to finish", modelLabel, residency)
+		if s.PartialText != "" {
+			tooltip = fmt.Sprintf("%s\n\n%s", s.PartialText, tooltip)
+		}
 		return WaybarMessage{
-			Text:    "󰍬 REC",
+			Text:    fmt.Sprintf("󰍬 %d:%02d", secs/60, secs%60),
 			Alt:     "recording",
-			Tooltip: fmt.Sprintf("Dictating (%s, %s)\nClick or press hotkey to finish", modelLabel, residency),
+			Tooltip: tooltip,
 			Class:   "recording",
 		}
 	case PhaseTranscribing:

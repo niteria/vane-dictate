@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -17,6 +18,11 @@ import (
 
 // Session is an active microphone recording session.
 type Session interface {
+	// Metrics returns the current captured sample count, smoothed audio level
+	// in [0, 1], and elapsed recording duration without copying audio samples.
+	Metrics() (sampleCount int, level float32, elapsed time.Duration)
+	// Snapshot returns a copy of all 16 kHz mono float32 samples captured so far.
+	Snapshot() []float32
 	// Stop ends recording and returns captured 16 kHz mono float32 samples in [-1, 1].
 	Stop() ([]float32, error)
 	// Cancel aborts recording and discards buffered audio.
@@ -80,6 +86,7 @@ func (r PipeWireRecorder) Start(ctx context.Context) (Session, error) {
 		cmd:        cmd,
 		cancel:     cancel,
 		maxSamples: maxSamples,
+		startedAt:  time.Now(),
 		done:       make(chan struct{}),
 	}
 	go sess.readLoop(stdout)
@@ -90,17 +97,39 @@ type pwSession struct {
 	cmd        *exec.Cmd
 	cancel     context.CancelFunc
 	maxSamples int
+	startedAt  time.Time
 
 	mu      sync.Mutex
 	samples []float32
+	level   float32
 	readErr error
 	stopped bool
 	done    chan struct{}
 }
 
+func rmsToLevel(sumSq float64, count int) float32 {
+	if count <= 0 || sumSq <= 0 {
+		return 0
+	}
+	rms := math.Sqrt(sumSq / float64(count))
+	if rms <= 1e-6 {
+		return 0
+	}
+	db := 20.0 * math.Log10(rms)
+	// Map [-52 dB, -12 dB] -> [0, 1] so room hum stays quiet and speech pulses nicely.
+	norm := (db + 52.0) / 40.0
+	if norm < 0 {
+		return 0
+	}
+	if norm > 1 {
+		return 1
+	}
+	return float32(norm)
+}
+
 func (s *pwSession) readLoop(r io.Reader) {
 	defer close(s.done)
-	buf := make([]byte, 4096)
+	buf := make([]byte, 2048) // ~64ms at 16 kHz s16le mono
 	var carry byte
 	hasCarry := false
 
@@ -108,25 +137,43 @@ func (s *pwSession) readLoop(r io.Reader) {
 		n, err := r.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
+			var sumSq float64
+			var count int
+
 			s.mu.Lock()
 			idx := 0
 			if hasCarry {
 				val := int16(binary.LittleEndian.Uint16([]byte{carry, chunk[0]}))
+				f := float32(val) / 32768.0
+				sumSq += float64(f) * float64(f)
+				count++
 				if len(s.samples) < s.maxSamples {
-					s.samples = append(s.samples, float32(val)/32768.0)
+					s.samples = append(s.samples, f)
 				}
 				idx = 1
 				hasCarry = false
 			}
 			for ; idx+1 < len(chunk); idx += 2 {
 				val := int16(binary.LittleEndian.Uint16(chunk[idx : idx+2]))
+				f := float32(val) / 32768.0
+				sumSq += float64(f) * float64(f)
+				count++
 				if len(s.samples) < s.maxSamples {
-					s.samples = append(s.samples, float32(val)/32768.0)
+					s.samples = append(s.samples, f)
 				}
 			}
 			if idx < len(chunk) {
 				carry = chunk[idx]
 				hasCarry = true
+			}
+			if count > 0 {
+				lvl := rmsToLevel(sumSq, count)
+				// Fast attack, gentle release.
+				if lvl > s.level {
+					s.level = lvl
+				} else {
+					s.level = s.level*0.65 + lvl*0.35
+				}
 			}
 			s.mu.Unlock()
 		}
@@ -139,6 +186,20 @@ func (s *pwSession) readLoop(r io.Reader) {
 			return
 		}
 	}
+}
+
+func (s *pwSession) Metrics() (int, float32, time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.samples), s.level, time.Since(s.startedAt)
+}
+
+func (s *pwSession) Snapshot() []float32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]float32, len(s.samples))
+	copy(out, s.samples)
+	return out
 }
 
 func (s *pwSession) terminate() {
@@ -189,6 +250,7 @@ func (s *pwSession) Cancel() error {
 
 	s.mu.Lock()
 	s.samples = nil
+	s.level = 0
 	s.mu.Unlock()
 	return nil
 }
