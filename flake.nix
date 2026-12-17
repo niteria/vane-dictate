@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     vane = {
-      url = "github:aurora-silicon/vane/feat/parakeet-low-latency";
+      url = "github:aurora-silicon/vane";
       flake = false;
     };
   };

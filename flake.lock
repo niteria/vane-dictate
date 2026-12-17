@@ -25,16 +25,15 @@
     "vane": {
       "flake": false,
       "locked": {
-        "lastModified": 1797536819,
-        "narHash": "sha256-ISn5ggrjswSCRfvuP+LAtFDgEv/Xini1w1KVPrjGSmo=",
+        "lastModified": 1797544685,
+        "narHash": "sha256-DJXdG8lRv03ud5gTNJx6a4ysOWNSoSyHlVRk1sQY54A=",
         "owner": "aurora-silicon",
         "repo": "vane",
-        "rev": "29d8a239ef92677acd3676bd7abfd3372eb5f5b6",
+        "rev": "aad995cf9137411bc5511ae342530703e05549b2",
         "type": "github"
       },
       "original": {
         "owner": "aurora-silicon",
-        "ref": "feat/parakeet-low-latency",
         "repo": "vane",
         "type": "github"
       }
