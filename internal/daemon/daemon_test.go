@@ -121,6 +121,11 @@ func TestDaemonToggleIdleUnloadAndWatch(t *testing.T) {
 	var loads, closes atomic.Int32
 	inj := &mockInjector{}
 
+	speech := make([]float32, 16000)
+	for i := range speech {
+		speech[i] = 0.1
+	}
+
 	d, err := New(Config{
 		SocketPath:      sock,
 		StatePath:       statePath,
@@ -129,7 +134,7 @@ func TestDaemonToggleIdleUnloadAndWatch(t *testing.T) {
 		PreviewInterval: 20 * time.Millisecond,
 		LevelInterval:   15 * time.Millisecond,
 		Logger:          log.New(io.Discard, "", 0),
-		Recorder:        &mockRecorder{samples: make([]float32, 16000)},
+		Recorder:        &mockRecorder{samples: speech},
 		Injector:        inj,
 		Loader: func() (engine.Engine, error) {
 			loads.Add(1)

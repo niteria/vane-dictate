@@ -111,7 +111,7 @@ func runDaemon(args []string) int {
 	audioTarget := fs.String("audio-target", "", "Optional PipeWire audio input node target")
 	pauseMedia := fs.Bool("pause-media", false, "Pause active MPRIS media players while recording")
 	livePreview := fs.Bool("live-preview", true, "Run periodic ANE partial transcription while recording for live HUD preview")
-	previewInterval := fs.Duration("preview-interval", 650*time.Millisecond, "Interval between live preview ANE passes")
+	previewInterval := fs.Duration("preview-interval", 50*time.Millisecond, "Poll interval for event-driven live preview ANE passes")
 	sockPath := fs.String("socket", daemon.DefaultSocketPath(), "Unix control socket path")
 	statePath := fs.String("state-file", daemon.DefaultStatePath(), "Atomic JSON state file path")
 	httpAddr := fs.String("http", "", "Optional OpenAI-compatible HTTP listen address (e.g. 127.0.0.1:8086)")

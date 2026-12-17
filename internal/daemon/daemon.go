@@ -46,21 +46,25 @@ type Daemon struct {
 	cfg Config
 	log *log.Logger
 
-	mu           sync.Mutex
-	phase        Phase
-	lastErr      string
-	partialText  string
-	audioLevel   float32
-	elapsedS     float64
-	recSess      audio.Session
-	recCancel    context.CancelFunc
-	recWG        sync.WaitGroup
-	mediaPauser  audio.MediaPauser
-	transcribing bool
-	subscribers  map[chan StateSnapshot]struct{}
-	idleTimer    *time.Timer
-	idleGen      uint64
-	closed       bool
+	mu                  sync.Mutex
+	phase               Phase
+	lastErr             string
+	partialText         string
+	audioLevel          float32
+	elapsedS            float64
+	previewLockedOffset int
+	previewLockedParts  []string
+	previewLastSamples  int
+	previewLastText     string
+	recSess             audio.Session
+	recCancel           context.CancelFunc
+	recWG               sync.WaitGroup
+	mediaPauser         audio.MediaPauser
+	transcribing        bool
+	subscribers         map[chan StateSnapshot]struct{}
+	idleTimer           *time.Timer
+	idleGen             uint64
+	closed              bool
 
 	// Engine lifecycle (protected by engMu; transcribeMu serializes ANE execution).
 	engMu        sync.Mutex
@@ -92,10 +96,10 @@ func New(cfg Config) (*Daemon, error) {
 		cfg.StatePath = DefaultStatePath()
 	}
 	if cfg.PreviewInterval <= 0 {
-		cfg.PreviewInterval = 650 * time.Millisecond
+		cfg.PreviewInterval = 50 * time.Millisecond
 	}
 	if cfg.LevelInterval <= 0 {
-		cfg.LevelInterval = 60 * time.Millisecond
+		cfg.LevelInterval = 33 * time.Millisecond
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -364,6 +368,15 @@ func (d *Daemon) runLevelLoop(ctx context.Context, sess audio.Session) {
 	}
 }
 
+func hasSpeechEnergy(samples []float32) bool {
+	for _, s := range samples {
+		if s >= 0.008 || s <= -0.008 {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *Daemon) runPreviewLoop(ctx context.Context, sess audio.Session) {
 	// Wait until the ANE engine is loaded (or recording ends early).
 	loadCh := make(chan engine.Engine, 1)
@@ -389,7 +402,10 @@ func (d *Daemon) runPreviewLoop(ctx context.Context, sess audio.Session) {
 	if sr <= 0 {
 		sr = 16000
 	}
-	minStepSamples := sr / 3 // ~330ms of new audio before running another preview pass
+	// Fire the first preview as soon as ~240ms of speech arrives, then run
+	// back-to-back whenever >=160ms of new audio with speech energy arrives.
+	minInitialSamples := (sr * 240) / 1000
+	minStepSamples := (sr * 160) / 1000
 	maxBucket := eng.MaxBucketSamples()
 	lastSampleCount := 0
 	lockedOffset := 0
@@ -404,7 +420,7 @@ func (d *Daemon) runPreviewLoop(ctx context.Context, sess audio.Session) {
 			return
 		case <-ticker.C:
 			n, _, _ := sess.Metrics()
-			if n-lastSampleCount < minStepSamples || n < int(float64(sr)*0.35) {
+			if n < minInitialSamples || n-lastSampleCount < minStepSamples {
 				continue
 			}
 
@@ -413,8 +429,20 @@ func (d *Daemon) runPreviewLoop(ctx context.Context, sess audio.Session) {
 				continue
 			}
 
+			// Skip redundant ANE passes if the newly arrived tail is pure silence
+			// and we already produced a preview for the preceding speech.
+			if lastSampleCount > 0 && lastSampleCount <= len(samples) && !hasSpeechEnergy(samples[lastSampleCount:]) {
+				lastSampleCount = len(samples)
+				d.mu.Lock()
+				if d.phase == PhaseRecording {
+					d.previewLastSamples = len(samples)
+				}
+				d.mu.Unlock()
+				continue
+			}
+
 			// If the active tail exceeds one ANE bucket, lock completed chunks
-			// so live preview stays a fast single-bucket ANE pass (~500ms).
+			// so live preview stays a fast single-bucket ANE pass.
 			tail := samples[lockedOffset:]
 			if maxBucket > 0 && len(tail) > maxBucket {
 				chunks := engine.SplitLongAudio(tail, sr, maxBucket)
@@ -471,6 +499,10 @@ func (d *Daemon) runPreviewLoop(ctx context.Context, sess audio.Session) {
 			if d.phase == PhaseRecording {
 				changed := d.partialText != combined
 				d.partialText = combined
+				d.previewLockedOffset = lockedOffset
+				d.previewLockedParts = append([]string(nil), lockedParts...)
+				d.previewLastSamples = len(samples)
+				d.previewLastText = combined
 				if res.ResidencyMode != "" {
 					d.engMu.Lock()
 					d.residency = res.ResidencyMode
@@ -519,6 +551,10 @@ func (d *Daemon) Start(ctx context.Context) (RPCResponse, error) {
 	d.partialText = ""
 	d.audioLevel = 0
 	d.elapsedS = 0
+	d.previewLockedOffset = 0
+	d.previewLockedParts = nil
+	d.previewLastSamples = 0
+	d.previewLastText = ""
 	d.lastErr = ""
 	d.recWG.Add(1)
 	go func() {
@@ -575,16 +611,50 @@ func (d *Daemon) Stop(req RPCRequest) (RPCResponse, error) {
 	if lang == "" {
 		lang = d.cfg.DefaultLang
 	}
-	res, err := d.TranscribeSamples(samples, engine.Request{
-		Language: lang,
-		Task:     d.cfg.DefaultTask,
-	})
-	if err != nil {
-		d.finishWithError(err)
-		return RPCResponse{OK: false, Action: "stop", Error: err.Error(), State: d.State()}, err
+
+	d.mu.Lock()
+	lockedOffset := d.previewLockedOffset
+	lockedParts := append([]string(nil), d.previewLockedParts...)
+	lastSamples := d.previewLastSamples
+	lastText := d.previewLastText
+	d.mu.Unlock()
+
+	var (
+		text      string
+		totalMS   float64
+		audioSecs float64
+	)
+	const reuseTailSamples = 1920 // 120ms @ 16 kHz
+	canReuse := lang == d.cfg.DefaultLang && lastSamples > 0 && lastSamples <= len(samples) &&
+		(len(samples)-lastSamples <= reuseTailSamples || !hasSpeechEnergy(samples[lastSamples:]))
+
+	if canReuse {
+		text = strings.TrimSpace(lastText)
+		audioSecs = float64(len(samples)) / 16000.0
+	} else {
+		tail := samples
+		prefix := []string(nil)
+		if lang == d.cfg.DefaultLang && lockedOffset > 0 && lockedOffset <= len(samples) {
+			tail = samples[lockedOffset:]
+			prefix = lockedParts
+		}
+		res, err := d.TranscribeSamples(tail, engine.Request{
+			Language: lang,
+			Task:     d.cfg.DefaultTask,
+		})
+		if err != nil {
+			d.finishWithError(err)
+			return RPCResponse{OK: false, Action: "stop", Error: err.Error(), State: d.State()}, err
+		}
+		parts := append([]string(nil), prefix...)
+		if t := strings.TrimSpace(res.Text); t != "" {
+			parts = append(parts, t)
+		}
+		text = strings.Join(parts, " ")
+		totalMS = res.TotalMS
+		audioSecs = float64(len(samples)) / 16000.0
 	}
 
-	text := strings.TrimSpace(res.Text)
 	if text != "" && !req.PrintOnly {
 		if injErr := d.cfg.Injector.Inject(text); injErr != nil {
 			d.log.Printf("inject error: %v", injErr)
@@ -596,6 +666,10 @@ func (d *Daemon) Stop(req RPCRequest) (RPCResponse, error) {
 	d.partialText = ""
 	d.audioLevel = 0
 	d.elapsedS = 0
+	d.previewLockedOffset = 0
+	d.previewLockedParts = nil
+	d.previewLastSamples = 0
+	d.previewLastText = ""
 	d.lastErr = ""
 	d.transcribing = false
 	d.mu.Unlock()
@@ -608,8 +682,8 @@ func (d *Daemon) Stop(req RPCRequest) (RPCResponse, error) {
 		Action:    "stop",
 		Text:      text,
 		NoSpeech:  text == "",
-		TotalMS:   res.TotalMS,
-		AudioSecs: res.AudioDurationS,
+		TotalMS:   totalMS,
+		AudioSecs: audioSecs,
 		State:     d.State(),
 	}, nil
 }
