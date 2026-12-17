@@ -1,0 +1,39 @@
+# Maintainer: niteria
+pkgname=vane-dictate
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Local Apple Neural Engine voice dictation daemon and Omarchy backend powered by vane'
+arch=('aarch64')
+url='https://github.com/niteria/vane-dictate'
+license=('MIT')
+depends=('pipewire' 'wl-clipboard' 'jq')
+optdepends=(
+  'wtype: fallback Wayland typing injection'
+  'playerctl: pause/resume MPRIS media while dictating'
+)
+makedepends=('go')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname-$pkgver"
+  CGO_ENABLED=0 go build -trimpath -o vane-dictate ./cmd/vane-dictate
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 vane-dictate "$pkgdir/usr/bin/vane-dictate"
+  install -Dm644 contrib/omarchy/systemd/vane-dictate.service \
+    "$pkgdir/usr/lib/systemd/user/vane-dictate.service"
+  install -Dm755 contrib/omarchy/bin/omarchy-dictation-vane \
+    "$pkgdir/usr/bin/omarchy-dictation-vane"
+  install -Dm755 contrib/omarchy/bin/omarchy-install-dictation-vane \
+    "$pkgdir/usr/bin/omarchy-install-dictation-vane"
+  install -Dm755 contrib/omarchy/bin/omarchy-remove-dictation-vane \
+    "$pkgdir/usr/bin/omarchy-remove-dictation-vane"
+  install -dm755 "$pkgdir/usr/share/vane-dictate/omarchy-plugin/vane-dictate-panel"
+  install -Dm644 contrib/omarchy/quickshell/vane-dictate-panel/manifest.json \
+    "$pkgdir/usr/share/vane-dictate/omarchy-plugin/vane-dictate-panel/manifest.json"
+  install -Dm644 contrib/omarchy/quickshell/vane-dictate-panel/Panel.qml \
+    "$pkgdir/usr/share/vane-dictate/omarchy-plugin/vane-dictate-panel/Panel.qml"
+}

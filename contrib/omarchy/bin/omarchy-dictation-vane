@@ -1,0 +1,66 @@
+#!/bin/bash
+
+# omarchy:summary=Record dictation using Vane (Apple Neural Engine)
+# omarchy:args=<start|stop|toggle>
+
+not_running=3
+no_speech=4
+
+vane_phase() {
+  local status
+  status=$(vane-dictate status --json 2>/dev/null) || return 1
+  jq -er '.phase // "idle"' <<< "$status"
+}
+
+ensure_running() {
+  systemctl --user start vane-dictate.service >/dev/null 2>&1 || return 1
+  for (( attempt = 0; attempt < 30; attempt++ )); do
+    if vane-dictate status >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.05
+  done
+  return 1
+}
+
+start() {
+  vane-dictate start
+  local result=$?
+  if (( result == not_running )); then
+    ensure_running && vane-dictate start
+  else
+    return "$result"
+  fi
+}
+
+stop() {
+  local text result error
+  if omarchy-cmd-missing vane-dictate; then
+    return 0
+  fi
+  error=$(mktemp 2>/dev/null) || error=""
+  text=$(vane-dictate stop --print 2>"${error:-/dev/stderr}")
+  result=$?
+  if (( result == 0 )) && [[ -n $text ]]; then
+    omarchy-clipboard-paste-text --universal "$text"
+  elif (( result == no_speech || result == not_running )); then
+    result=0
+  elif [[ -n $error ]]; then
+    cat "$error" >&2
+  fi
+  [[ -z $error ]] || rm -f "$error"
+  return "$result"
+}
+
+case "${1:-}" in
+  start) start ;;
+  stop) stop ;;
+  toggle)
+    if [[ $(vane_phase) == "recording" ]]; then
+      stop
+    else
+      start
+    fi
+    ;;
+  *) echo "Usage: omarchy dictation vane <start|stop|toggle>" >&2; exit 1 ;;
+esac

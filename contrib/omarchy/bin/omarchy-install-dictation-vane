@@ -1,0 +1,32 @@
+#!/bin/bash
+
+# omarchy:summary=Install and configure Vane ANE dictation
+# omarchy:requires-sudo=true
+
+set -e
+
+echo "Installing Vane ANE dictation..."
+if omarchy-cmd-missing vane-dictate; then
+  omarchy-pkg-add vane-dictate
+fi
+
+model_dir="${VANE_DICTATE_MODEL:-${XDG_DATA_HOME:-$HOME/.local/share}/vane-dictate/model}"
+if [[ ! -d $model_dir ]]; then
+  echo "Note: place a compiled vane STT bundle (e.g. Parakeet-TDT-0.6B-v3) at $model_dir" >&2
+fi
+
+systemctl --user daemon-reload
+systemctl --user enable --now vane-dictate.service
+
+config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+plugins="$config_home/omarchy/plugins"
+if [[ -d /usr/share/vane-dictate/omarchy-plugin/vane-dictate-panel ]]; then
+  mkdir -p "$plugins"
+  ln -sfn /usr/share/vane-dictate/omarchy-plugin/vane-dictate-panel "$plugins/vane-dictate-panel"
+  omarchy-shell -q shell rescanPlugins 2>/dev/null || true
+  omarchy-shell shell putBarWidget vane-dictate.panel '{"section":"tray"}' 2>/dev/null || true
+fi
+
+omarchy-dictation-use vane
+omarchy-restart-hyprctl
+omarchy-notification-send -g  "Vane ANE dictation ready" "Hold Right Alt or press Alt + Space to dictate." -t 10000

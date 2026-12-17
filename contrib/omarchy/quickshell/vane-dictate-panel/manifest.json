@@ -1,0 +1,7 @@
+{
+  "id": "vane-dictate.panel",
+  "name": "Vane ANE Dictation",
+  "version": "0.1.0",
+  "entry": "Panel.qml",
+  "type": "bar-widget"
+}

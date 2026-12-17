@@ -1,0 +1,45 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797333387,
+        "narHash": "sha256-9v7b6pvlx1WyNgmmyRbquy/NZUev21epOQBK3x6jFUM=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "0e38b80e89954d74990f056730ca713b6d95cdd6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "vane": "vane"
+      }
+    },
+    "vane": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797510428,
+        "narHash": "sha256-4cAcxOWzozuy9dqMYD7JF87FRhieAY8PH4cIgKZsHV0=",
+        "owner": "aurora-silicon",
+        "repo": "vane",
+        "rev": "617d2d826bdffb6aaadd32c2e1fdf5c0dcaeb88c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "aurora-silicon",
+        "ref": "feat/export-stt-packages",
+        "repo": "vane",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

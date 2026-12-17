@@ -1,0 +1,5 @@
+/vane-dictate
+/result
+/result-*
+*.test
+*.out

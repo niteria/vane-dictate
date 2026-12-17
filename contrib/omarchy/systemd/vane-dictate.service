@@ -1,0 +1,16 @@
+[Unit]
+Description=Vane Apple Neural Engine dictation daemon
+After=graphical-session.target pipewire.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/vane-dictate daemon --output none --idle-unload 5m
+Restart=on-failure
+RestartSec=2
+KillMode=control-group
+TimeoutStopSec=10
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

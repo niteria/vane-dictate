@@ -1,0 +1,12 @@
+#!/bin/bash
+
+# omarchy:summary=Remove Vane ANE dictation
+# omarchy:requires-sudo=true
+
+set -e
+
+systemctl --user disable --now vane-dictate.service 2>/dev/null || true
+rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/vane-dictate-panel"
+omarchy-shell -q shell rescanPlugins 2>/dev/null || true
+omarchy-pkg-drop vane-dictate
+omarchy-restart-hyprctl
