@@ -54,10 +54,11 @@ Commands:
   stop      Stop recording, transcribe on ANE, and paste (or --print)
   toggle    Start recording if idle, or stop & transcribe if recording
   cancel    Abort active recording without transcribing
-  status    Show daemon and ANE model residency status (--json)
-  unload    Immediately release the ANE model from device memory
-  watch     Stream live status updates (--waybar for Waybar JSON)
-  monitor   Live TUI dashboard of ANE, GPU, CPU, and power counters`)
+  status        Show daemon and ANE model residency status (--json)
+  unload        Immediately release the ANE model from device memory
+  switch-model  Live-switch model bundle (cycles sibling models if no path given)
+  watch         Stream live status updates (--waybar for Waybar JSON)
+  monitor       Live TUI dashboard of ANE, GPU, CPU, and power counters`)
 }
 
 func main() {
@@ -82,6 +83,8 @@ func main() {
 		code = runSimpleAction("cancel", args)
 	case "unload":
 		code = runSimpleAction("unload", args)
+	case "switch-model":
+		code = runSwitchModel(args)
 	case "status":
 		code = runStatus(args)
 	case "watch":
@@ -143,12 +146,15 @@ func runDaemon(args []string) int {
 	}
 
 	logger := log.New(os.Stderr, "vane-dictate: ", log.LstdFlags)
-	loader := func() (engine.Engine, error) {
-		return engine.Open(*modelPath, engine.Options{
+	loaderForPath := func(path string) (engine.Engine, error) {
+		return engine.Open(path, engine.Options{
 			Kind:    engine.Kind(*kind),
 			Device:  *device,
 			InPlace: *inPlace,
 		})
+	}
+	loader := func() (engine.Engine, error) {
+		return loaderForPath(*modelPath)
 	}
 
 	d, err := daemon.New(daemon.Config{
@@ -163,7 +169,9 @@ func runDaemon(args []string) int {
 		PauseMedia:      *pauseMedia,
 		LivePreview:     *livePreview,
 		PreviewInterval: *previewInterval,
+		ModelPath:       *modelPath,
 		Loader:          loader,
+		LoaderForPath:   loaderForPath,
 		Recorder: audio.PipeWireRecorder{
 			SampleRate:  16000,
 			Target:      *audioTarget,
@@ -302,6 +310,39 @@ func runWatch(args []string) int {
 	if err := daemon.Watch(*sockPath, *waybar, os.Stdout); err != nil {
 		return 1
 	}
+	return 0
+}
+
+func runSwitchModel(args []string) int {
+	fs := flag.NewFlagSet("switch-model", flag.ContinueOnError)
+	sockPath := fs.String("socket", daemon.DefaultSocketPath(), "Unix control socket path")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	target := ""
+	if fs.NArg() > 0 {
+		target = fs.Arg(0)
+	}
+	resp, err := daemon.Send(*sockPath, daemon.RPCRequest{
+		Action:    "switch_model",
+		ModelPath: target,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return exitNotRunning
+	}
+	if !resp.OK {
+		fmt.Fprintf(os.Stderr, "error: %s\n", resp.Error)
+		return 1
+	}
+	name := resp.State.ModelName
+	if name == "" {
+		name = resp.State.ModelPath
+	}
+	fmt.Printf("switched to %s\n", name)
 	return 0
 }
 

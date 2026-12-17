@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -33,7 +34,9 @@ type Config struct {
 	LivePreview     bool
 	PreviewInterval time.Duration // default 650ms
 	LevelInterval   time.Duration // default 60ms
+	ModelPath       string
 	Loader          engine.Loader
+	LoaderForPath   func(path string) (engine.Engine, error)
 	Recorder        audio.Recorder
 	Injector        inject.Injector
 	Logger          *log.Logger
@@ -70,6 +73,7 @@ type Daemon struct {
 	engMu        sync.Mutex
 	transcribeMu sync.Mutex
 	eng          engine.Engine
+	modelPath    string
 	modelName    string
 	modelKind    string
 	residency    string
@@ -78,10 +82,79 @@ type Daemon struct {
 	loadErr      error
 }
 
+// ModelOption describes an installed compiled model bundle on disk.
+type ModelOption struct {
+	Path      string
+	ModelName string
+	Label     string
+}
+
+// DiscoverModels scans the parent directory of activePath for compiled model
+// bundles containing manifest.json, deduplicating symlinks.
+func DiscoverModels(activePath string) []ModelOption {
+	if activePath == "" {
+		return nil
+	}
+	baseDir := filepath.Dir(activePath)
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var opts []ModelOption
+	addCandidate := func(p string) {
+		resolved := p
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			resolved = r
+		}
+		if _, ok := seen[resolved]; ok {
+			return
+		}
+		manifestPath := filepath.Join(resolved, "manifest.json")
+		if _, err := os.Stat(manifestPath); err != nil {
+			return
+		}
+		seen[resolved] = struct{}{}
+		name := readModelNameFromManifest(resolved)
+		label := filepath.Base(resolved)
+		if name != "" {
+			label = name
+		}
+		opts = append(opts, ModelOption{
+			Path:      resolved,
+			ModelName: name,
+			Label:     label,
+		})
+	}
+	for _, e := range entries {
+		addCandidate(filepath.Join(baseDir, e.Name()))
+	}
+	addCandidate(activePath)
+	sort.Slice(opts, func(i, j int) bool { return opts[i].Path < opts[j].Path })
+	return opts
+}
+
+func readModelNameFromManifest(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		return ""
+	}
+	var m struct {
+		ModelName string `json:"model_name"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(m.ModelName)
+}
+
 // New constructs a Daemon from cfg.
 func New(cfg Config) (*Daemon, error) {
-	if cfg.Loader == nil {
-		return nil, errors.New("daemon requires engine.Loader")
+	if cfg.Loader == nil && cfg.LoaderForPath == nil {
+		return nil, errors.New("daemon requires engine.Loader or LoaderForPath")
 	}
 	if cfg.Recorder == nil {
 		cfg.Recorder = audio.PipeWireRecorder{}
@@ -105,10 +178,18 @@ func New(cfg Config) (*Daemon, error) {
 	if logger == nil {
 		logger = log.New(os.Stderr, "vane-dictate: ", log.LstdFlags)
 	}
+	resolvedPath := cfg.ModelPath
+	if resolvedPath != "" {
+		if r, err := filepath.EvalSymlinks(resolvedPath); err == nil {
+			resolvedPath = r
+		}
+	}
 	return &Daemon{
 		cfg:         cfg,
 		log:         logger,
 		phase:       PhaseIdle,
+		modelPath:   resolvedPath,
+		modelName:   readModelNameFromManifest(resolvedPath),
 		mediaPauser: audio.MediaPauser{Enabled: cfg.PauseMedia},
 		subscribers: make(map[chan StateSnapshot]struct{}),
 	}, nil
@@ -128,6 +209,7 @@ func (d *Daemon) State() StateSnapshot {
 	loaded := d.eng != nil
 	loading := d.loading
 	name := d.modelName
+	modelPath := d.modelPath
 	kind := d.modelKind
 	residency := d.residency
 	d.engMu.Unlock()
@@ -137,6 +219,7 @@ func (d *Daemon) State() StateSnapshot {
 		ModelLoaded:   loaded,
 		ModelLoading:  loading,
 		ModelName:     name,
+		ModelPath:     modelPath,
 		ModelKind:     kind,
 		ResidencyMode: residency,
 		PartialText:   partial,
@@ -228,7 +311,18 @@ func (d *Daemon) startWarmup() {
 
 	go func() {
 		t0 := time.Now()
-		eng, err := d.cfg.Loader()
+		d.engMu.Lock()
+		loadPath := d.modelPath
+		d.engMu.Unlock()
+		var (
+			eng engine.Engine
+			err error
+		)
+		if d.cfg.LoaderForPath != nil && loadPath != "" {
+			eng, err = d.cfg.LoaderForPath(loadPath)
+		} else {
+			eng, err = d.cfg.Loader()
+		}
 		d.engMu.Lock()
 		d.loading = false
 		if err != nil {
@@ -325,6 +419,100 @@ func (d *Daemon) Unload() error {
 	d.log.Printf("unloaded ANE model (released device memory)")
 	d.broadcast()
 	return err
+}
+
+// SwitchModel swaps the active compiled model bundle live without restarting
+// the daemon. When targetPath is empty, it cycles to the next sibling model
+// bundle in the active model's parent directory.
+func (d *Daemon) SwitchModel(targetPath string) error {
+	if d.cfg.LoaderForPath == nil {
+		return errors.New("daemon does not support dynamic model switching")
+	}
+
+	d.transcribeMu.Lock()
+	defer d.transcribeMu.Unlock()
+
+	d.engMu.Lock()
+	done := d.loadDone
+	loading := d.loading
+	curPath := d.modelPath
+	d.engMu.Unlock()
+	if loading && done != nil {
+		<-done
+	}
+
+	d.mu.Lock()
+	if d.phase == PhaseRecording || d.transcribing {
+		d.mu.Unlock()
+		return errors.New("cannot switch model while recording or transcribing")
+	}
+	if d.idleTimer != nil {
+		d.idleTimer.Stop()
+		d.idleTimer = nil
+	}
+	d.mu.Unlock()
+
+	if targetPath == "" {
+		opts := DiscoverModels(curPath)
+		if len(opts) < 2 {
+			return fmt.Errorf("need at least 2 installed model bundles in %s to cycle", filepath.Dir(curPath))
+		}
+		nextIdx := 0
+		for i, opt := range opts {
+			if opt.Path == curPath {
+				nextIdx = (i + 1) % len(opts)
+				break
+			}
+		}
+		targetPath = opts[nextIdx].Path
+	}
+
+	resolved := targetPath
+	if r, err := filepath.EvalSymlinks(targetPath); err == nil {
+		resolved = r
+	}
+	if _, err := os.Stat(filepath.Join(resolved, "manifest.json")); err != nil {
+		return fmt.Errorf("model %q missing manifest.json: %w", targetPath, err)
+	}
+	if resolved == curPath {
+		return nil
+	}
+
+	d.engMu.Lock()
+	eng := d.eng
+	wasLoaded := eng != nil
+	d.eng = nil
+	d.residency = ""
+	d.modelPath = resolved
+	d.modelName = readModelNameFromManifest(resolved)
+	d.modelKind = ""
+	d.engMu.Unlock()
+
+	if eng != nil {
+		_ = eng.Close()
+	}
+
+	// If the daemon's configured --model path is a symlink in the same directory
+	// (e.g. ~/.local/share/vane-dictate/model -> model-v2), keep the symlink in
+	// sync so the selected model persists across daemon restarts.
+	if d.cfg.ModelPath != "" {
+		if fi, err := os.Lstat(d.cfg.ModelPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			if filepath.Dir(d.cfg.ModelPath) == filepath.Dir(resolved) {
+				tmpLink := d.cfg.ModelPath + ".switch.tmp"
+				_ = os.Remove(tmpLink)
+				if err := os.Symlink(filepath.Base(resolved), tmpLink); err == nil {
+					_ = os.Rename(tmpLink, d.cfg.ModelPath)
+				}
+			}
+		}
+	}
+
+	d.log.Printf("switched ANE model to %s (%s)", d.modelName, resolved)
+	d.broadcast()
+	if wasLoaded {
+		d.startWarmup()
+	}
+	return nil
 }
 
 func (d *Daemon) resetIdleTimer() {
@@ -883,6 +1071,13 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
 	case "unload":
 		err := d.Unload()
 		resp := RPCResponse{OK: err == nil, Action: "unload", State: d.State()}
+		if err != nil {
+			resp.Error = err.Error()
+		}
+		_ = writeJSONLine(conn, resp)
+	case "switch_model":
+		err := d.SwitchModel(req.ModelPath)
+		resp := RPCResponse{OK: err == nil, Action: "switch_model", State: d.State()}
 		if err != nil {
 			resp.Error = err.Error()
 		}

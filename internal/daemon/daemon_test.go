@@ -24,14 +24,20 @@ import (
 )
 
 type mockEngine struct {
-	mu      sync.Mutex
-	closed  bool
-	text    string
-	onClose func()
+	mu        sync.Mutex
+	closed    bool
+	text      string
+	modelName string
+	onClose   func()
 }
 
-func (m *mockEngine) Kind() engine.Kind     { return engine.KindParakeet }
-func (m *mockEngine) ModelName() string     { return "parakeet-tdt-0.6b-v3" }
+func (m *mockEngine) Kind() engine.Kind { return engine.KindParakeet }
+func (m *mockEngine) ModelName() string {
+	if m.modelName != "" {
+		return m.modelName
+	}
+	return "parakeet-tdt-0.6b-v3"
+}
 func (m *mockEngine) SampleRate() int       { return 16000 }
 func (m *mockEngine) MaxBucketSamples() int { return 16000 * 20 }
 func (m *mockEngine) TranscribeBucket(samples []float32, _ engine.Request) (engine.Result, error) {
@@ -305,5 +311,78 @@ func TestHTTPTranscriptionsAndAuth(t *testing.T) {
 	}
 	if parsed.Text != "hello from ane" {
 		t.Fatalf("got text %q, want %q", parsed.Text, "hello from ane")
+	}
+}
+
+func TestSwitchModelLive(t *testing.T) {
+	dir := t.TempDir()
+	mV2 := filepath.Join(dir, "model-v2")
+	mV3 := filepath.Join(dir, "model-v3")
+	if err := os.MkdirAll(mV2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(mV3, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(mV2, "manifest.json"), []byte(`{"model_name":"nvidia/parakeet-tdt-0.6b-v2"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(mV3, "manifest.json"), []byte(`{"model_name":"nvidia/parakeet-tdt-0.6b-v3"}`), 0o644)
+	link := filepath.Join(dir, "model")
+	if err := os.Symlink("model-v2", link); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := DiscoverModels(link)
+	if len(opts) != 2 {
+		t.Fatalf("DiscoverModels = %d, want 2: %+v", len(opts), opts)
+	}
+
+	var loadedPaths []string
+	var closedCount atomic.Int32
+	d, err := New(Config{
+		SocketPath: filepath.Join(dir, "c.sock"),
+		StatePath:  filepath.Join(dir, "s.json"),
+		ModelPath:  link,
+		Logger:     log.New(io.Discard, "", 0),
+		LoaderForPath: func(p string) (engine.Engine, error) {
+			loadedPaths = append(loadedPaths, p)
+			return &mockEngine{
+				text:      filepath.Base(p),
+				modelName: readModelNameFromManifest(p),
+				onClose:   func() { closedCount.Add(1) },
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer d.Unload()
+
+	if st := d.State(); st.ModelName != "nvidia/parakeet-tdt-0.6b-v2" {
+		t.Fatalf("standby ModelName = %q, want v2", st.ModelName)
+	}
+	if _, err := d.ensureEngine(); err != nil {
+		t.Fatalf("ensureEngine: %v", err)
+	}
+
+	// Cycle live from v2 -> v3.
+	if err := d.SwitchModel(""); err != nil {
+		t.Fatalf("SwitchModel: %v", err)
+	}
+	if closedCount.Load() != 1 {
+		t.Fatalf("expected previous engine closed on switch, got %d", closedCount.Load())
+	}
+	if st := d.State(); st.ModelName != "nvidia/parakeet-tdt-0.6b-v3" {
+		t.Fatalf("after switch ModelName = %q, want v3", st.ModelName)
+	}
+	target, err := os.Readlink(link)
+	if err != nil || target != "model-v3" {
+		t.Fatalf("symlink target = %q (err=%v), want model-v3", target, err)
+	}
+	// Wait for background reload of v3.
+	if _, err := d.ensureEngine(); err != nil {
+		t.Fatalf("ensureEngine after switch: %v", err)
+	}
+	if len(loadedPaths) != 2 || filepath.Base(loadedPaths[1]) != "model-v3" {
+		t.Fatalf("unexpected loadedPaths: %v", loadedPaths)
 	}
 }

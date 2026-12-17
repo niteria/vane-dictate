@@ -98,6 +98,9 @@ type Sample struct {
 	PowerAvailable bool
 	PowerWatts     float64
 
+	AvailableModels int
+	Notice          string
+
 	State daemon.StateSnapshot
 }
 
@@ -694,12 +697,12 @@ func RenderFrame(s Sample, aneHist, gpuHist, procCPUHist, sysCPUHist []float64, 
 		aneRight = ansiRed + "ane_stats unavailable" + ansiReset
 	}
 	writeCardTop(&b, width, ansiCyan+ansiBold+"APPLE NEURAL ENGINE (ANE)"+ansiReset+ansiSlate+"  /dev/accel/accel0"+ansiReset, aneRight)
-	barW := inner - 34
-	if barW < 16 {
-		barW = 16
-	}
-	aneBar := renderBar(s.ANEPct, barW, ansiCyan, ansiCyanDim)
 	aneMeta := fmt.Sprintf("  %s%d resident chains · %d zero-copy dmabufs%s", ansiWhite, s.AccelFDs, s.DMABufFDs, ansiReset)
+	aneBarW := inner - visibleLen(aneMeta)
+	if aneBarW < 12 {
+		aneBarW = 12
+	}
+	aneBar := renderBar(s.ANEPct, aneBarW, ansiCyan, ansiCyanDim)
 	writeCardLine(&b, width, aneBar+aneMeta)
 	for _, row := range renderBrailleGraph(aneHist, inner, aneRows, ansiCyan) {
 		writeCardLine(&b, width, row)
@@ -721,8 +724,12 @@ func RenderFrame(s Sample, aneHist, gpuHist, procCPUHist, sysCPUHist []float64, 
 		gpuRight = ansiSlate + "agx_stats unavailable" + ansiReset
 	}
 	writeCardTop(&b, width, ansiPurple+ansiBold+"APPLE AGX GPU"+ansiReset+ansiSlate+"  /dev/dri/renderD128"+ansiReset, gpuRight)
-	gpuBar := renderBar(s.GPUPct, barW, ansiPurple, ansiPurpDim)
 	gpuMeta := fmt.Sprintf("  %s%s%s", ansiSlate, "compositor only · zero inference work", ansiReset)
+	gpuBarW := inner - visibleLen(gpuMeta)
+	if gpuBarW < 12 {
+		gpuBarW = 12
+	}
+	gpuBar := renderBar(s.GPUPct, gpuBarW, ansiPurple, ansiPurpDim)
 	writeCardLine(&b, width, gpuBar+gpuMeta)
 	for _, row := range renderBrailleGraph(gpuHist, inner, gpuRows, ansiPurple) {
 		writeCardLine(&b, width, row)
@@ -753,7 +760,7 @@ func RenderFrame(s Sample, aneHist, gpuHist, procCPUHist, sysCPUHist []float64, 
 	// Live preview / proof footer
 	modelStr := s.State.ModelName
 	if modelStr == "" {
-		modelStr = "nvidia/parakeet-tdt-0.6b-v3"
+		modelStr = "ANE model"
 	}
 	resStr := "standby"
 	if s.State.ModelLoaded {
@@ -769,11 +776,18 @@ func RenderFrame(s Sample, aneHist, gpuHist, procCPUHist, sysCPUHist []float64, 
 		}
 		preview = truncateRunesTail(preview, maxPreview)
 		b.WriteString(fmt.Sprintf(" %sLive:%s %s%s%s\r\n", ansiCyan+ansiBold, ansiReset, ansiWhite, preview, ansiReset))
+	} else if s.Notice != "" {
+		b.WriteString(fmt.Sprintf(" %s%s%s\r\n", ansiAmber+ansiBold, truncateANSI(s.Notice, width-2), ansiReset))
 	} else {
-		b.WriteString(fmt.Sprintf(" %sModel:%s %s%s%s (%s)  %sPID:%s %d  %sPress q to quit%s\r\n",
+		keysHint := "[q] quit"
+		if s.AvailableModels >= 2 {
+			keysHint = fmt.Sprintf("[m] switch model (%d)  [q] quit", s.AvailableModels)
+		}
+		line := fmt.Sprintf(" %sModel:%s %s%s%s (%s)  %sPID:%s %d  %s%s%s",
 			ansiSlate, ansiReset, ansiWhite, modelStr, ansiReset, resStr,
 			ansiSlate, ansiReset, s.DaemonPID,
-			ansiDim, ansiReset))
+			ansiDim, keysHint, ansiReset)
+		b.WriteString(truncateANSI(line, width) + ansiReset + "\r\n")
 	}
 	aneSrc := s.ANEPath
 	if aneSrc == "" {
@@ -784,6 +798,10 @@ func RenderFrame(s Sample, aneHist, gpuHist, procCPUHist, sysCPUHist []float64, 
 		gpuSrc = "/sys/class/drm/card1/device/agx_stats"
 	}
 	srcLine := fmt.Sprintf(" %sSources:%s %s · %s · /proc/stat", ansiDim, ansiReset+ansiSlate, aneSrc, gpuSrc)
+	if visibleLen(srcLine) > width {
+		srcLine = fmt.Sprintf(" %sSources:%s %s · %s · /proc/stat", ansiDim, ansiReset+ansiSlate,
+			strings.TrimPrefix(aneSrc, "/sys/class/"), strings.TrimPrefix(gpuSrc, "/sys/class/"))
+	}
 	b.WriteString(truncateANSI(srcLine, width) + ansiReset)
 
 	return b.String()
@@ -1040,6 +1058,25 @@ func Run(ctx context.Context, opts Options) error {
 	// Watch live daemon state in background.
 	var stateMu sync.RWMutex
 	var curState daemon.StateSnapshot
+	var noticeText string
+	var noticeUntil time.Time
+	var switching bool
+
+	setNotice := func(msg string, dur time.Duration) {
+		stateMu.Lock()
+		noticeText = msg
+		noticeUntil = time.Now().Add(dur)
+		stateMu.Unlock()
+	}
+	getNotice := func(now time.Time) string {
+		stateMu.RLock()
+		defer stateMu.RUnlock()
+		if now.Before(noticeUntil) {
+			return noticeText
+		}
+		return ""
+	}
+
 	if resp, err := daemon.Send(opts.SocketPath, daemon.RPCRequest{Action: "status"}); err == nil && resp.OK {
 		curState = resp.State
 	}
@@ -1084,7 +1121,9 @@ func Run(ctx context.Context, opts Options) error {
 
 	if opts.Once {
 		time.Sleep(opts.Interval)
-		sample := collector.SampleNow(time.Now(), getState())
+		st := getState()
+		sample := collector.SampleNow(time.Now(), st)
+		sample.AvailableModels = len(daemon.DiscoverModels(st.ModelPath))
 		aneHist.push(sample.ANEPct)
 		gpuHist.push(sample.GPUPct)
 		procCPUHist.push(sample.DaemonCPU)
@@ -1094,7 +1133,7 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 
-	// Enter alternate screen, hide cursor, and enable raw stdin for instant 'q' quit.
+	// Enter alternate screen, hide cursor, and enable raw stdin for instant 'm'/'q' keys.
 	restoreTerm := enterRawMode(os.Stdin)
 	defer restoreTerm()
 
@@ -1106,7 +1145,7 @@ func Run(ctx context.Context, opts Options) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// Listen for 'q', 'Q', Esc, or Ctrl+C on stdin.
+	// Listen for 'q'/'Q'/Esc/Ctrl+C to quit, or 'm'/'M' to live-switch models.
 	go func() {
 		var buf [8]byte
 		for {
@@ -1115,9 +1154,43 @@ func Run(ctx context.Context, opts Options) error {
 				return
 			}
 			for _, ch := range buf[:n] {
-				if ch == 'q' || ch == 'Q' || ch == 3 || ch == 27 {
+				switch ch {
+				case 'q', 'Q', 3, 27:
 					cancel()
 					return
+				case 'm', 'M':
+					stateMu.Lock()
+					if switching {
+						stateMu.Unlock()
+						continue
+					}
+					switching = true
+					stateMu.Unlock()
+					setNotice("Switching ANE model...", 3*time.Second)
+					go func() {
+						defer func() {
+							stateMu.Lock()
+							switching = false
+							stateMu.Unlock()
+						}()
+						resp, err := daemon.Send(opts.SocketPath, daemon.RPCRequest{Action: "switch_model"})
+						if err != nil {
+							setNotice("Switch failed: "+err.Error(), 3*time.Second)
+							return
+						}
+						if !resp.OK {
+							setNotice("Switch failed: "+resp.Error, 3*time.Second)
+							return
+						}
+						stateMu.Lock()
+						curState = resp.State
+						stateMu.Unlock()
+						name := resp.State.ModelName
+						if name == "" {
+							name = filepath.Base(resp.State.ModelPath)
+						}
+						setNotice("Switched → "+name, 2500*time.Millisecond)
+					}()
 				}
 			}
 		}
@@ -1131,7 +1204,10 @@ func Run(ctx context.Context, opts Options) error {
 		case <-runCtx.Done():
 			return nil
 		case now := <-ticker.C:
-			sample := collector.SampleNow(now, getState())
+			st := getState()
+			sample := collector.SampleNow(now, st)
+			sample.AvailableModels = len(daemon.DiscoverModels(st.ModelPath))
+			sample.Notice = getNotice(now)
 			aneHist.push(sample.ANEPct)
 			gpuHist.push(sample.GPUPct)
 			procCPUHist.push(sample.DaemonCPU)

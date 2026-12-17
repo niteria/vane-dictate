@@ -22,10 +22,11 @@ const (
 
 // RPCRequest is a single newline-delimited JSON command sent over the Unix control socket.
 type RPCRequest struct {
-	Action    string `json:"action"` // start | stop | toggle | cancel | status | unload | watch
+	Action    string `json:"action"` // start | stop | toggle | cancel | status | unload | watch | switch_model
 	PrintOnly bool   `json:"print_only,omitempty"`
 	Language  string `json:"language,omitempty"`
 	Waybar    bool   `json:"waybar,omitempty"`
+	ModelPath string `json:"model_path,omitempty"`
 }
 
 // RPCResponse is the newline-delimited JSON reply to a control command.
@@ -46,6 +47,7 @@ type StateSnapshot struct {
 	ModelLoaded   bool    `json:"model_loaded"`
 	ModelLoading  bool    `json:"model_loading,omitempty"`
 	ModelName     string  `json:"model_name,omitempty"`
+	ModelPath     string  `json:"model_path,omitempty"`
 	ModelKind     string  `json:"model_kind,omitempty"`
 	ResidencyMode string  `json:"residency_mode,omitempty"`
 	PartialText   string  `json:"partial_text,omitempty"`
