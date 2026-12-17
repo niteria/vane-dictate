@@ -20,6 +20,7 @@ import (
 	"github.com/niteria/vane-dictate/internal/daemon"
 	"github.com/niteria/vane-dictate/internal/engine"
 	"github.com/niteria/vane-dictate/internal/inject"
+	"github.com/niteria/vane-dictate/internal/monitor"
 	"github.com/niteria/vane-dictate/internal/sleep"
 )
 
@@ -55,7 +56,8 @@ Commands:
   cancel    Abort active recording without transcribing
   status    Show daemon and ANE model residency status (--json)
   unload    Immediately release the ANE model from device memory
-  watch     Stream live status updates (--waybar for Waybar JSON)`)
+  watch     Stream live status updates (--waybar for Waybar JSON)
+  monitor   Live TUI dashboard of ANE, GPU, CPU, and power counters`)
 }
 
 func main() {
@@ -84,6 +86,8 @@ func main() {
 		code = runStatus(args)
 	case "watch":
 		code = runWatch(args)
+	case "monitor", "top":
+		code = runMonitor(args)
 	case "-h", "--help", "help":
 		usage()
 		code = 0
@@ -296,6 +300,30 @@ func runWatch(args []string) int {
 		return 1
 	}
 	if err := daemon.Watch(*sockPath, *waybar, os.Stdout); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func runMonitor(args []string) int {
+	fs := flag.NewFlagSet("monitor", flag.ContinueOnError)
+	sockPath := fs.String("socket", daemon.DefaultSocketPath(), "Unix control socket path")
+	interval := fs.Duration("interval", 200*time.Millisecond, "Telemetry sampling interval")
+	once := fs.Bool("once", false, "Render one snapshot frame and exit")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := monitor.Run(ctx, monitor.Options{
+		SocketPath: *sockPath,
+		Interval:   *interval,
+		Once:       *once,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
 	return 0
