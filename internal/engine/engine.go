@@ -180,9 +180,10 @@ type parakeetAdapter struct {
 	eng *parakeet.ParakeetEngine
 }
 
-func (a *parakeetAdapter) Kind() Kind        { return KindParakeet }
-func (a *parakeetAdapter) ModelName() string { return a.eng.Manifest().ModelName }
-func (a *parakeetAdapter) SampleRate() int   { return a.eng.Manifest().Mel.SampleRate }
+func (a *parakeetAdapter) Kind() Kind            { return KindParakeet }
+func (a *parakeetAdapter) ModelName() string     { return a.eng.Manifest().ModelName }
+func (a *parakeetAdapter) ResidencyMode() string { return a.eng.ResidencyMode() }
+func (a *parakeetAdapter) SampleRate() int       { return a.eng.Manifest().Mel.SampleRate }
 func (a *parakeetAdapter) MaxBucketSamples() int {
 	m := a.eng.Manifest()
 	// Leave one STFT hop of margin so mel length stays strictly within TMel.
@@ -254,6 +255,7 @@ type moonshineAdapter struct {
 
 func (a *moonshineAdapter) Kind() Kind            { return KindMoonshine }
 func (a *moonshineAdapter) ModelName() string     { return a.eng.Manifest().ModelName }
+func (a *moonshineAdapter) ResidencyMode() string { return a.eng.ResidencyMode() }
 func (a *moonshineAdapter) SampleRate() int       { return a.eng.Manifest().SampleRate }
 func (a *moonshineAdapter) MaxBucketSamples() int { return a.eng.Manifest().MaxSamples }
 

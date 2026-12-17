@@ -237,7 +237,14 @@ func (d *Daemon) startWarmup() {
 			d.eng = eng
 			d.modelName = eng.ModelName()
 			d.modelKind = string(eng.Kind())
-			d.log.Printf("loaded ANE model %s (%s) in %s", d.modelName, d.modelKind, time.Since(t0).Round(time.Millisecond))
+			if rr, ok := eng.(interface{ ResidencyMode() string }); ok {
+				d.residency = rr.ResidencyMode()
+			}
+			if d.residency != "" {
+				d.log.Printf("loaded ANE model %s (%s, %s) in %s", d.modelName, d.modelKind, d.residency, time.Since(t0).Round(time.Millisecond))
+			} else {
+				d.log.Printf("loaded ANE model %s (%s) in %s", d.modelName, d.modelKind, time.Since(t0).Round(time.Millisecond))
+			}
 		}
 		close(done)
 		d.engMu.Unlock()
