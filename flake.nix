@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     vane = {
-      url = "github:aurora-silicon/vane/feat/export-stt-packages";
+      url = "github:aurora-silicon/vane/main";
       flake = false;
     };
   };
