@@ -1,6 +1,7 @@
-// Package engine wraps vane's ANE speech-to-text libraries (Parakeet-TDT,
-// Whisper, and Moonshine) behind a unified Engine interface with automatic
-// bundle-format detection and long-audio silence-aware chunking.
+// Package engine wraps vane-dictate's ANE speech-to-text runtimes (Parakeet-TDT,
+// Whisper, and Moonshine) built on vane's pkg/ane SDK behind a unified Engine
+// interface with automatic bundle-format detection and long-audio silence-aware
+// chunking.
 package engine
 
 import (
@@ -11,13 +12,14 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/aurora-silicon/vane/pkg/moonshine"
-	"github.com/aurora-silicon/vane/pkg/parakeet"
-	"github.com/aurora-silicon/vane/pkg/whisper"
+	"github.com/aurora-silicon/vane/pkg/ane"
+	"github.com/niteria/vane-dictate/internal/moonshine"
+	"github.com/niteria/vane-dictate/internal/parakeet"
+	"github.com/niteria/vane-dictate/internal/whisper"
 )
 
 // ErrNoMatchingDevice is returned when no compatible Linux accel/ane device is found.
-var ErrNoMatchingDevice = parakeet.ErrNoMatchingDevice
+var ErrNoMatchingDevice = ane.ErrNoMatchingDevice
 
 // Kind identifies the underlying vane STT model architecture.
 type Kind string

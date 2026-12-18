@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     vane = {
-      url = "github:aurora-silicon/vane";
+      url = "github:aurora-silicon/vane/main";
       flake = false;
     };
   };
@@ -49,7 +49,7 @@
 
             cp -r ${vane} "$TMPDIR/vane-src"
             chmod -R u+w "$TMPDIR/vane-src"
-            sed -i "s|=> ../vane-v2|=> $TMPDIR/vane-src|" go.mod
+            go mod edit -replace="github.com/aurora-silicon/vane=$TMPDIR/vane-src"
 
             CGO_ENABLED=0 go build -trimpath -o vane-dictate ./cmd/vane-dictate
             $CC -O2 -Wall -Wextra cmd/vane-dictate-overlay/main.c \
@@ -110,7 +110,7 @@
             cp -r ${vane} vane-src
             chmod -R u+w work vane-src
             cd work
-            sed -i "s|=> ../vane-v2|=> $PWD/../vane-src|" go.mod
+            go mod edit -replace="github.com/aurora-silicon/vane=$PWD/../vane-src"
 
             export HOME="$TMPDIR"
             export GOCACHE="$TMPDIR/go-cache"

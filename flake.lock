@@ -25,15 +25,16 @@
     "vane": {
       "flake": false,
       "locked": {
-        "lastModified": 1797544685,
-        "narHash": "sha256-DJXdG8lRv03ud5gTNJx6a4ysOWNSoSyHlVRk1sQY54A=",
+        "lastModified": 1797594943,
+        "narHash": "sha256-vtlGbpZGgmKc7UvE88fAMwRvzZm2lNvkz9rv7gawoQc=",
         "owner": "aurora-silicon",
         "repo": "vane",
-        "rev": "aad995cf9137411bc5511ae342530703e05549b2",
+        "rev": "f368fffbb233a82b187f471f6170d8588a505114",
         "type": "github"
       },
       "original": {
         "owner": "aurora-silicon",
+        "ref": "main",
         "repo": "vane",
         "type": "github"
       }

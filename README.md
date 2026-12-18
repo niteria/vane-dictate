@@ -1,10 +1,10 @@
 # vane-dictate
 
-Local, zero-subscription voice dictation daemon for Linux on Apple Silicon (MacBook Neo H17 / M-series), powered directly by [vane](https://github.com/aurora-silicon/vane)'s Go ANE libraries (`pkg/parakeet`, `pkg/whisper`, `pkg/moonshine`).
+Local, zero-subscription voice dictation daemon for Linux on Apple Silicon (MacBook Neo H17 / M-series), bundling pure-Go Parakeet, Whisper, and Moonshine inference engines built directly on [vane](https://github.com/aurora-silicon/vane)'s Go ANE SDK (`pkg/ane`, `pkg/fp16`).
 
 ## Features
 
-- **Pure-Go, direct ANE inference:** Imports `github.com/aurora-silicon/vane/pkg/{parakeet,whisper,moonshine}` directly — zero Python, PyTorch, ONNX Runtime, CoreML, or cloud calls at runtime.
+- **Pure-Go, direct ANE inference:** Imports `github.com/aurora-silicon/vane/pkg/{ane,fp16}` directly and bundles its own pure-Go Parakeet, Whisper, and Moonshine inference engines — zero Python, PyTorch, ONNX Runtime, CoreML, or cloud calls at runtime.
 - **Auto-detecting STT bundles:** Point `--model` at any compiled Parakeet-TDT (25 languages incl. Polish + English, 17–21× RT), Whisper, or Moonshine bundle.
 - **Laptop-friendly memory & battery hygiene:**
   - **Concurrent warm-up:** Starts PipeWire recording immediately (`<5 ms`) and prepares ANE chains in the background while you speak, then releases all `/dev/accel/accel0` FDs and DMA surfaces after `--idle-unload` (default `5m`) and before systemd `PrepareForSleep` (deep sleep / `s2r`).
