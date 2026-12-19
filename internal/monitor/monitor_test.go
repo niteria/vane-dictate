@@ -191,3 +191,58 @@ func TestLayoutRowsAndWrapText(t *testing.T) {
 		t.Fatalf("expected wrapping at width 10, got %v", wrapped)
 	}
 }
+
+func TestRenderFrameExactBounds(t *testing.T) {
+	s := Sample{
+		ANEAvailable:    true,
+		ANEPath:         "/sys/class/accel/accel0/device/ane_stats",
+		ANEPct:          87.6,
+		ANEJobsPerS:     482,
+		ANEPower:        "active",
+		GPUAvailable:    true,
+		GPUPath:         "/sys/class/drm/card1/device/agx_stats",
+		GPUPct:          0.4,
+		GPUFreqMHz:      618,
+		SysCPUPct:       12.3,
+		CoreCPUPct:      []float64{5, 10, 15, 20, 5, 1},
+		CoreLabels:      []string{"P0", "E1", "E2", "E3", "E4", "P5"},
+		DaemonPID:       806030,
+		DaemonCPU:       1.4,
+		DaemonRSSMB:     128,
+		AccelFDs:        27,
+		DMABufFDs:       6,
+		DRIFDs:          0,
+		PowerAvailable:  true,
+		PowerWatts:      5.4,
+		AvailableModels: 2,
+		PastedText:      "Apple Neural Engine running Parakeet TDT locally on Linux with zero GPU usage.",
+		State: daemon.StateSnapshot{
+			Phase:       daemon.PhaseRecording,
+			ModelLoaded: true,
+			ModelName:   "nvidia/parakeet-tdt-0.6b-v2",
+			PartialText: "live streaming preview text",
+			ElapsedS:    4.2,
+		},
+	}
+
+	for _, sz := range [][2]int{{64, 20}, {80, 24}, {100, 28}, {118, 36}, {160, 48}} {
+		w, h := sz[0], sz[1]
+		frame := RenderFrame(s, []float64{10, 50, 88}, []float64{0, 0.4, 0}, []float64{1, 1.4, 1.2}, []float64{8, 12, 10}, w, h)
+		lines := strings.Split(frame, "\r\n")
+		if len(lines) > h {
+			t.Fatalf("%dx%d: rendered %d lines > height %d", w, h, len(lines), h)
+		}
+		for i, ln := range lines {
+			vl := visibleLen(ln)
+			if vl > w {
+				t.Fatalf("%dx%d line %d visibleLen=%d > width %d: %q", w, h, i, vl, w, ln)
+			}
+			// Card top, body, and bottom lines must match terminal width exactly.
+			if strings.Contains(ln, "╭") || strings.Contains(ln, "╰") || strings.Contains(ln, "│") {
+				if vl != w {
+					t.Fatalf("%dx%d card line %d visibleLen=%d != width %d", w, h, i, vl, w)
+				}
+			}
+		}
+	}
+}

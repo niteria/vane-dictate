@@ -665,11 +665,11 @@ func RenderFrame(s Sample, aneHist, gpuHist, procCPUHist, sysCPUHist []float64, 
 		powerText = fmt.Sprintf("%sSystem Power:%s %s%.1f W%s", ansiSlate, ansiReset, ansiBold+ansiWhite, s.PowerWatts, ansiReset)
 	}
 	title := ansiBold + ansiWhite + "VANE-DICTATE" + ansiReset + ansiSlate + " · Apple Silicon Live Hardware Monitor" + ansiReset
-	b.WriteString(" " + title + "   " + badge)
+	headerLine := " " + title + "   " + badge
 	if powerText != "" {
-		b.WriteString("   " + powerText)
+		headerLine += "   " + powerText
 	}
-	b.WriteString("\r\n")
+	b.WriteString(truncateANSI(headerLine, width) + ansiReset + "\x1b[K\r\n")
 
 	// Determine graph and pasted-text card rows dynamically so all 4 cards + header + footer fit cleanly.
 	aneRows, gpuRows, cpuRows, pasteRows := layoutRows(height)
@@ -776,17 +776,17 @@ func RenderFrame(s Sample, aneHist, gpuHist, procCPUHist, sysCPUHist []float64, 
 		resStr = "loading onto ANE..."
 	}
 	if s.Notice != "" {
-		b.WriteString(fmt.Sprintf(" %s%s%s\r\n", ansiAmber+ansiBold, truncateANSI(s.Notice, width-2), ansiReset))
+		b.WriteString(" " + ansiAmber + ansiBold + truncateANSI(s.Notice, width-1) + ansiReset + "\x1b[K\r\n")
 	} else {
 		keysHint := "[Ctrl+U] clear  [Ctrl+Q] quit"
 		if s.AvailableModels >= 2 {
-			keysHint = fmt.Sprintf("[Ctrl+M] switch (%d)  [Ctrl+U] clear  [Ctrl+Q] quit", s.AvailableModels)
+			keysHint = fmt.Sprintf("[Ctrl+M] model (%d)  [Ctrl+U] clear  [Ctrl+Q] quit", s.AvailableModels)
 		}
 		line := fmt.Sprintf(" %sModel:%s %s%s%s (%s)  %sPID:%s %d  %s%s%s",
 			ansiSlate, ansiReset, ansiWhite, modelStr, ansiReset, resStr,
 			ansiSlate, ansiReset, s.DaemonPID,
 			ansiDim, keysHint, ansiReset)
-		b.WriteString(truncateANSI(line, width) + ansiReset + "\r\n")
+		b.WriteString(truncateANSI(line, width) + ansiReset + "\x1b[K\r\n")
 	}
 	aneSrc := s.ANEPath
 	if aneSrc == "" {
@@ -801,7 +801,7 @@ func RenderFrame(s Sample, aneHist, gpuHist, procCPUHist, sysCPUHist []float64, 
 		srcLine = fmt.Sprintf(" %sSources:%s %s · %s · /proc/stat", ansiDim, ansiReset+ansiSlate,
 			strings.TrimPrefix(aneSrc, "/sys/class/"), strings.TrimPrefix(gpuSrc, "/sys/class/"))
 	}
-	b.WriteString(truncateANSI(srcLine, width) + ansiReset)
+	b.WriteString(truncateANSI(srcLine, width) + ansiReset + "\x1b[K")
 
 	return b.String()
 }
@@ -1242,31 +1242,47 @@ func resampleTail(vals []float64, n int) []float64 {
 }
 
 func writeCardTop(b *strings.Builder, width int, left, right string) {
+	// Fixed chrome: "╭─ " (3) + " " (1) + dashes (>=1) + " " (1) + " ─╮" (3) = 8 + dashes.
+	maxContent := width - 9
+	if maxContent < 2 {
+		b.WriteString(ansiBorder + "╭" + strings.Repeat("─", max(width-2, 0)) + "╮" + ansiReset + "\x1b[K\r\n")
+		return
+	}
 	lw := visibleLen(left)
 	rw := visibleLen(right)
-	dashCount := width - 6 - lw - rw
+	if lw+rw > maxContent {
+		if rw > maxContent/2 {
+			right = truncateANSI(right, maxContent/2) + ansiReset
+			rw = visibleLen(right)
+		}
+		if lw+rw > maxContent {
+			left = truncateANSI(left, max(maxContent-rw, 0)) + ansiReset
+			lw = visibleLen(left)
+		}
+	}
+	dashCount := width - 8 - lw - rw
 	if dashCount < 1 {
 		dashCount = 1
 	}
-	b.WriteString(ansiBorder + "╭─ " + ansiReset + left + ansiBorder + " " + strings.Repeat("─", dashCount) + " " + ansiReset + right + ansiBorder + " ─╮" + ansiReset + "\r\n")
+	b.WriteString(ansiBorder + "╭─ " + ansiReset + left + ansiBorder + " " + strings.Repeat("─", dashCount) + " " + ansiReset + right + ansiBorder + " ─╮" + ansiReset + "\x1b[K\r\n")
 }
 
 func writeCardLine(b *strings.Builder, width int, content string) {
 	inner := width - 4
 	vis := visibleLen(content)
 	if vis > inner {
-		content = truncateANSI(content, inner)
+		content = truncateANSI(content, inner) + ansiReset
 		vis = visibleLen(content)
 	}
 	pad := inner - vis
 	if pad < 0 {
 		pad = 0
 	}
-	b.WriteString(ansiBorder + "│ " + ansiReset + content + strings.Repeat(" ", pad) + ansiBorder + " │" + ansiReset + "\r\n")
+	b.WriteString(ansiBorder + "│ " + ansiReset + content + strings.Repeat(" ", pad) + ansiBorder + " │" + ansiReset + "\x1b[K\r\n")
 }
 
 func writeCardBottom(b *strings.Builder, width int) {
-	b.WriteString(ansiBorder + "╰" + strings.Repeat("─", width-2) + "╯" + ansiReset + "\r\n")
+	b.WriteString(ansiBorder + "╰" + strings.Repeat("─", width-2) + "╯" + ansiReset + "\x1b[K\r\n")
 }
 
 func visibleLen(s string) int {
@@ -1530,7 +1546,9 @@ func Run(ctx context.Context, opts Options) error {
 	haveSample := false
 	renderNow := func(sample Sample) error {
 		w, h := termSize(opts.Out)
-		frame := "\x1b[H" + RenderFrame(sample, aneHist.vals, gpuHist.vals, procCPUHist.vals, sysCPUHist.vals, w, h) + "\x1b[J"
+		// Wrap full frame in DEC Mode 2026 synchronized output so Alacritty paints
+		// atomically in a single commit without flicker or tearing.
+		frame := "\x1b[?2026h\x1b[H" + RenderFrame(sample, aneHist.vals, gpuHist.vals, procCPUHist.vals, sysCPUHist.vals, w, h) + "\x1b[J\x1b[?2026l"
 		_, err := io.WriteString(opts.Out, frame)
 		return err
 	}
