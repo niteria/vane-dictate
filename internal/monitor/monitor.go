@@ -18,6 +18,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/niteria/vane-dictate/internal/daemon"
@@ -100,6 +102,7 @@ type Sample struct {
 
 	AvailableModels int
 	Notice          string
+	PastedText      string
 
 	State daemon.StateSnapshot
 }
@@ -668,19 +671,8 @@ func RenderFrame(s Sample, aneHist, gpuHist, procCPUHist, sysCPUHist []float64, 
 	}
 	b.WriteString("\r\n")
 
-	// Determine graph rows dynamically so everything fits cleanly in any terminal height.
-	aneRows := 4
-	gpuRows := 3
-	cpuRows := 3
-	if height >= 30 {
-		aneRows = 5
-		gpuRows = 4
-		cpuRows = 4
-	} else if height < 24 {
-		aneRows = 3
-		gpuRows = 2
-		cpuRows = 2
-	}
+	// Determine graph and pasted-text card rows dynamically so all 4 cards + header + footer fit cleanly.
+	aneRows, gpuRows, cpuRows, pasteRows := layoutRows(height)
 
 	// 1. ANE Card (Hero)
 	anePowerBadge := ansiSlate + "POWER: unknown" + ansiReset
@@ -757,7 +749,22 @@ func RenderFrame(s Sample, aneHist, gpuHist, procCPUHist, sysCPUHist []float64, 
 	}
 	writeCardBottom(&b, width)
 
-	// Live preview / proof footer
+	// 4. Pasted / Transcribed Text Card
+	pasteRight := ansiSlate + "Dictate into this window (ALT+SPACE)" + ansiReset
+	if strings.TrimSpace(s.State.PartialText) != "" {
+		pasteRight = ansiCyan + ansiBold + "● LIVE PREVIEW" + ansiReset
+	} else if s.PastedText != "" {
+		words := len(strings.Fields(s.PastedText))
+		pasteRight = fmt.Sprintf("%s%d words%s  %s[Ctrl+U] clear%s", ansiWhite, words, ansiReset, ansiDim, ansiReset)
+	}
+	writeCardTop(&b, width, ansiGreen+ansiBold+"PASTED TEXT"+ansiReset+ansiSlate+"  bracketed paste & live transcript"+ansiReset, pasteRight)
+	pasteLines := renderPasteLines(s.PastedText, s.State.PartialText, inner, pasteRows)
+	for _, pl := range pasteLines {
+		writeCardLine(&b, width, pl)
+	}
+	writeCardBottom(&b, width)
+
+	// Model / shortcut / source footer
 	modelStr := s.State.ModelName
 	if modelStr == "" {
 		modelStr = "ANE model"
@@ -768,20 +775,12 @@ func RenderFrame(s Sample, aneHist, gpuHist, procCPUHist, sysCPUHist []float64, 
 	} else if s.State.ModelLoading {
 		resStr = "loading onto ANE..."
 	}
-	if s.State.PartialText != "" {
-		preview := strings.TrimSpace(s.State.PartialText)
-		maxPreview := width - 16
-		if maxPreview < 20 {
-			maxPreview = 20
-		}
-		preview = truncateRunesTail(preview, maxPreview)
-		b.WriteString(fmt.Sprintf(" %sLive:%s %s%s%s\r\n", ansiCyan+ansiBold, ansiReset, ansiWhite, preview, ansiReset))
-	} else if s.Notice != "" {
+	if s.Notice != "" {
 		b.WriteString(fmt.Sprintf(" %s%s%s\r\n", ansiAmber+ansiBold, truncateANSI(s.Notice, width-2), ansiReset))
 	} else {
-		keysHint := "[q] quit"
+		keysHint := "[Ctrl+U] clear  [Ctrl+Q] quit"
 		if s.AvailableModels >= 2 {
-			keysHint = fmt.Sprintf("[m] switch model (%d)  [q] quit", s.AvailableModels)
+			keysHint = fmt.Sprintf("[Ctrl+M] switch (%d)  [Ctrl+U] clear  [Ctrl+Q] quit", s.AvailableModels)
 		}
 		line := fmt.Sprintf(" %sModel:%s %s%s%s (%s)  %sPID:%s %d  %s%s%s",
 			ansiSlate, ansiReset, ansiWhite, modelStr, ansiReset, resStr,
@@ -805,6 +804,291 @@ func RenderFrame(s Sample, aneHist, gpuHist, procCPUHist, sysCPUHist []float64, 
 	b.WriteString(truncateANSI(srcLine, width) + ansiReset)
 
 	return b.String()
+}
+
+func layoutRows(height int) (aneRows, gpuRows, cpuRows, pasteRows int) {
+	// Fixed lines: header (1) + 4 cards * 2 borders (8) + 3 hardware sub-lines (3) + footer (2) = 14.
+	avail := height - 14
+	if avail < 6 {
+		return 2, 1, 1, 2
+	}
+	pasteRows = avail / 3
+	if pasteRows < 2 {
+		pasteRows = 2
+	}
+	if pasteRows > 10 {
+		pasteRows = 10
+	}
+	rem := avail - pasteRows
+	aneRows = (rem * 4) / 10
+	if aneRows < 2 {
+		aneRows = 2
+	}
+	gpuRows = (rem - aneRows) / 2
+	if gpuRows < 1 {
+		gpuRows = 1
+	}
+	cpuRows = rem - aneRows - gpuRows
+	if cpuRows < 1 {
+		cpuRows = 1
+		if aneRows > 2 {
+			aneRows--
+		}
+	}
+	return aneRows, gpuRows, cpuRows, pasteRows
+}
+
+func renderPasteLines(pasted, partial string, width, maxRows int) []string {
+	if maxRows < 1 {
+		maxRows = 1
+	}
+	pasted = strings.TrimSpace(pasted)
+	partial = strings.TrimSpace(partial)
+
+	var lines []string
+	if pasted == "" && partial == "" {
+		lines = append(lines, ansiDim+ansiSlate+"Waiting for pasted / dictated text… (press Ctrl+M to switch model)"+ansiReset)
+	} else {
+		if pasted != "" {
+			for _, wl := range wrapText(pasted, width) {
+				lines = append(lines, ansiWhite+wl+ansiReset)
+			}
+		}
+		if partial != "" {
+			for i, wl := range wrapText(partial, max(width-2, 10)) {
+				prefix := "  "
+				if i == 0 {
+					prefix = "● "
+				}
+				lines = append(lines, ansiCyan+prefix+wl+ansiReset)
+			}
+		}
+	}
+	if len(lines) > maxRows {
+		lines = lines[len(lines)-maxRows:]
+	}
+	for len(lines) < maxRows {
+		lines = append(lines, "")
+	}
+	return lines
+}
+
+// wrapText word-wraps UTF-8 text into lines of at most width runes, preserving explicit newlines.
+func wrapText(text string, width int) []string {
+	if width < 8 {
+		width = 8
+	}
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	rawLines := strings.Split(text, "\n")
+	var out []string
+	for _, rl := range rawLines {
+		rl = strings.TrimSpace(rl)
+		if rl == "" {
+			continue
+		}
+		words := strings.Fields(rl)
+		var cur strings.Builder
+		curLen := 0
+		for _, w := range words {
+			wRunes := []rune(w)
+			wLen := len(wRunes)
+			if curLen == 0 {
+				for len(wRunes) > width {
+					out = append(out, string(wRunes[:width]))
+					wRunes = wRunes[width:]
+				}
+				cur.WriteString(string(wRunes))
+				curLen = len(wRunes)
+				continue
+			}
+			if curLen+1+wLen <= width {
+				cur.WriteByte(' ')
+				cur.WriteString(w)
+				curLen += 1 + wLen
+				continue
+			}
+			out = append(out, cur.String())
+			cur.Reset()
+			for len(wRunes) > width {
+				out = append(out, string(wRunes[:width]))
+				wRunes = wRunes[width:]
+			}
+			cur.WriteString(string(wRunes))
+			curLen = len(wRunes)
+		}
+		if curLen > 0 {
+			out = append(out, cur.String())
+		}
+	}
+	return out
+}
+
+func appendPastedText(existing, incoming string) string {
+	incoming = strings.ReplaceAll(incoming, "\r\n", "\n")
+	incoming = strings.ReplaceAll(incoming, "\r", "\n")
+	if incoming == "" {
+		return existing
+	}
+	const maxRunes = 4000
+	var combined string
+	if existing == "" {
+		combined = incoming
+	} else {
+		last, _ := utf8.DecodeLastRuneInString(existing)
+		first, _ := utf8.DecodeRuneInString(incoming)
+		if unicode.IsSpace(last) || unicode.IsSpace(first) || strings.ContainsRune(".,!?;:)]}", first) {
+			combined = existing + incoming
+		} else {
+			combined = existing + " " + incoming
+		}
+	}
+	runes := []rune(combined)
+	if len(runes) > maxRunes {
+		combined = string(runes[len(runes)-maxRunes:])
+	}
+	return combined
+}
+
+type inputEventKind int
+
+const (
+	inputQuit inputEventKind = iota + 1
+	inputSwitchModel
+	inputClearPaste
+	inputBackspace
+	inputPaste
+	inputText
+)
+
+type inputEvent struct {
+	kind inputEventKind
+	text string
+}
+
+// inputParser parses raw terminal bytes with bracketed paste (\x1b[200~ ... \x1b[201~)
+// so pasted text containing 'm', 'q', or newlines never triggers monitor commands.
+type inputParser struct {
+	buf     []byte
+	inPaste bool
+	paste   []byte
+}
+
+var (
+	pasteStartSeq = []byte("\x1b[200~")
+	pasteEndSeq   = []byte("\x1b[201~")
+	ctrlMKittySeq = []byte("\x1b[109;5u")
+)
+
+func (p *inputParser) Feed(chunk []byte) []inputEvent {
+	p.buf = append(p.buf, chunk...)
+	var events []inputEvent
+
+	for len(p.buf) > 0 {
+		if p.inPaste {
+			if idx := bytes.Index(p.buf, pasteEndSeq); idx >= 0 {
+				p.paste = append(p.paste, p.buf[:idx]...)
+				p.buf = p.buf[idx+len(pasteEndSeq):]
+				p.inPaste = false
+				if len(p.paste) > 0 {
+					events = append(events, inputEvent{kind: inputPaste, text: string(p.paste)})
+					p.paste = p.paste[:0]
+				}
+				continue
+			}
+			// Keep a small tail in case pasteEndSeq spans Read() boundaries.
+			keep := len(pasteEndSeq) - 1
+			if len(p.buf) > keep {
+				cut := len(p.buf) - keep
+				p.paste = append(p.paste, p.buf[:cut]...)
+				p.buf = p.buf[cut:]
+			}
+			break
+		}
+
+		b := p.buf[0]
+		if b == 0x1b {
+			if len(p.buf) == 1 {
+				// Wait for following escape sequence bytes (or ignore lone Esc).
+				break
+			}
+			if bytes.HasPrefix(p.buf, pasteStartSeq) {
+				p.buf = p.buf[len(pasteStartSeq):]
+				p.inPaste = true
+				p.paste = p.paste[:0]
+				continue
+			}
+			if len(p.buf) < len(pasteStartSeq) && bytes.HasPrefix(pasteStartSeq, p.buf) {
+				break
+			}
+			if bytes.HasPrefix(p.buf, ctrlMKittySeq) {
+				p.buf = p.buf[len(ctrlMKittySeq):]
+				events = append(events, inputEvent{kind: inputSwitchModel})
+				continue
+			}
+			if len(p.buf) < len(ctrlMKittySeq) && bytes.HasPrefix(ctrlMKittySeq, p.buf) {
+				break
+			}
+			// Consume CSI (\x1b[...final) or SS3 (\x1bO.) sequences cleanly.
+			if p.buf[1] == '[' {
+				end := -1
+				for i := 2; i < len(p.buf); i++ {
+					if p.buf[i] >= 0x40 && p.buf[i] <= 0x7e {
+						end = i + 1
+						break
+					}
+				}
+				if end < 0 {
+					if len(p.buf) > 32 {
+						p.buf = p.buf[1:]
+						continue
+					}
+					break
+				}
+				p.buf = p.buf[end:]
+				continue
+			}
+			if p.buf[1] == 'O' {
+				if len(p.buf) < 3 {
+					break
+				}
+				p.buf = p.buf[3:]
+				continue
+			}
+			// Unknown 2-byte escape sequence: drop ESC + next byte.
+			p.buf = p.buf[2:]
+			continue
+		}
+
+		switch b {
+		case 0x03, 0x11: // Ctrl+C or Ctrl+Q
+			p.buf = p.buf[1:]
+			events = append(events, inputEvent{kind: inputQuit})
+		case 0x0d: // Ctrl+M (with ICRNL disabled)
+			p.buf = p.buf[1:]
+			events = append(events, inputEvent{kind: inputSwitchModel})
+		case 0x15, 0x0c: // Ctrl+U or Ctrl+L
+			p.buf = p.buf[1:]
+			events = append(events, inputEvent{kind: inputClearPaste})
+		case 0x7f, 0x08: // Backspace
+			p.buf = p.buf[1:]
+			events = append(events, inputEvent{kind: inputBackspace})
+		default:
+			if b < 0x20 {
+				p.buf = p.buf[1:]
+				continue
+			}
+			if !utf8.FullRune(p.buf) {
+				break
+			}
+			r, sz := utf8.DecodeRune(p.buf)
+			p.buf = p.buf[sz:]
+			if r != utf8.RuneError && (unicode.IsPrint(r) || r == '\t') {
+				events = append(events, inputEvent{kind: inputText, text: string(r)})
+			}
+		}
+	}
+	return events
 }
 
 func coreColor(pct float64) string {
@@ -1060,13 +1344,22 @@ func Run(ctx context.Context, opts Options) error {
 	var curState daemon.StateSnapshot
 	var noticeText string
 	var noticeUntil time.Time
+	var pastedText string
 	var switching bool
+	redrawCh := make(chan struct{}, 1)
+	triggerRedraw := func() {
+		select {
+		case redrawCh <- struct{}{}:
+		default:
+		}
+	}
 
 	setNotice := func(msg string, dur time.Duration) {
 		stateMu.Lock()
 		noticeText = msg
 		noticeUntil = time.Now().Add(dur)
 		stateMu.Unlock()
+		triggerRedraw()
 	}
 	getNotice := func(now time.Time) string {
 		stateMu.RLock()
@@ -1075,6 +1368,11 @@ func Run(ctx context.Context, opts Options) error {
 			return noticeText
 		}
 		return ""
+	}
+	getPasted := func() string {
+		stateMu.RLock()
+		defer stateMu.RUnlock()
+		return pastedText
 	}
 
 	if resp, err := daemon.Send(opts.SocketPath, daemon.RPCRequest{Action: "status"}); err == nil && resp.OK {
@@ -1133,32 +1431,61 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 
-	// Enter alternate screen, hide cursor, and enable raw stdin for instant 'm'/'q' keys.
+	// Enter alternate screen, hide cursor, enable bracketed paste, and raw stdin.
 	restoreTerm := enterRawMode(os.Stdin)
 	defer restoreTerm()
 
-	_, _ = io.WriteString(opts.Out, "\x1b[?1049h\x1b[?25l\x1b[2J")
+	_, _ = io.WriteString(opts.Out, "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[2J")
 	defer func() {
-		_, _ = io.WriteString(opts.Out, "\x1b[?25h\x1b[?1049l")
+		_, _ = io.WriteString(opts.Out, "\x1b[?2004l\x1b[?25h\x1b[?1049l")
 	}()
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// Listen for 'q'/'Q'/Esc/Ctrl+C to quit, or 'm'/'M' to live-switch models.
+	// Listen for Ctrl+Q/Ctrl+C (quit), Ctrl+M (switch model), Ctrl+U/Ctrl+L (clear paste),
+	// and bracketed paste / typed text into the PASTED TEXT card.
 	go func() {
-		var buf [8]byte
+		var parser inputParser
+		var buf [4096]byte
 		for {
 			n, err := os.Stdin.Read(buf[:])
 			if err != nil || n == 0 {
 				return
 			}
-			for _, ch := range buf[:n] {
-				switch ch {
-				case 'q', 'Q', 3, 27:
+			for _, ev := range parser.Feed(buf[:n]) {
+				switch ev.kind {
+				case inputQuit:
 					cancel()
 					return
-				case 'm', 'M':
+				case inputClearPaste:
+					stateMu.Lock()
+					pastedText = ""
+					stateMu.Unlock()
+					triggerRedraw()
+				case inputBackspace:
+					stateMu.Lock()
+					if pastedText != "" {
+						_, sz := utf8.DecodeLastRuneInString(pastedText)
+						pastedText = pastedText[:len(pastedText)-sz]
+					}
+					stateMu.Unlock()
+					triggerRedraw()
+				case inputPaste:
+					stateMu.Lock()
+					pastedText = appendPastedText(pastedText, ev.text)
+					stateMu.Unlock()
+					triggerRedraw()
+				case inputText:
+					stateMu.Lock()
+					pastedText += ev.text
+					runes := []rune(pastedText)
+					if len(runes) > 4000 {
+						pastedText = string(runes[len(runes)-4000:])
+					}
+					stateMu.Unlock()
+					triggerRedraw()
+				case inputSwitchModel:
 					stateMu.Lock()
 					if switching {
 						stateMu.Unlock()
@@ -1199,22 +1526,44 @@ func Run(ctx context.Context, opts Options) error {
 	ticker := time.NewTicker(opts.Interval)
 	defer ticker.Stop()
 
+	var lastSample Sample
+	haveSample := false
+	renderNow := func(sample Sample) error {
+		w, h := termSize(opts.Out)
+		frame := "\x1b[H" + RenderFrame(sample, aneHist.vals, gpuHist.vals, procCPUHist.vals, sysCPUHist.vals, w, h) + "\x1b[J"
+		_, err := io.WriteString(opts.Out, frame)
+		return err
+	}
+
 	for {
 		select {
 		case <-runCtx.Done():
 			return nil
+		case <-redrawCh:
+			if !haveSample {
+				continue
+			}
+			s := lastSample
+			s.State = getState()
+			s.AvailableModels = len(daemon.DiscoverModels(s.State.ModelPath))
+			s.Notice = getNotice(time.Now())
+			s.PastedText = getPasted()
+			if err := renderNow(s); err != nil {
+				return err
+			}
 		case now := <-ticker.C:
 			st := getState()
 			sample := collector.SampleNow(now, st)
 			sample.AvailableModels = len(daemon.DiscoverModels(st.ModelPath))
 			sample.Notice = getNotice(now)
+			sample.PastedText = getPasted()
+			lastSample = sample
+			haveSample = true
 			aneHist.push(sample.ANEPct)
 			gpuHist.push(sample.GPUPct)
 			procCPUHist.push(sample.DaemonCPU)
 			sysCPUHist.push(sample.SysCPUPct)
-			w, h := termSize(opts.Out)
-			frame := "\x1b[H" + RenderFrame(sample, aneHist.vals, gpuHist.vals, procCPUHist.vals, sysCPUHist.vals, w, h) + "\x1b[J"
-			if _, err := io.WriteString(opts.Out, frame); err != nil {
+			if err := renderNow(sample); err != nil {
 				return err
 			}
 		}
@@ -1250,7 +1599,8 @@ func enterRawMode(f *os.File) func() {
 		return func() {}
 	}
 	raw := orig
-	raw.Lflag &^= syscall.ECHO | syscall.ICANON
+	raw.Iflag &^= syscall.IXON | syscall.ICRNL
+	raw.Lflag &^= syscall.ECHO | syscall.ICANON | syscall.ISIG
 	raw.Cc[syscall.VMIN] = 1
 	raw.Cc[syscall.VTIME] = 0
 	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(syscall.TCSETS), uintptr(unsafe.Pointer(&raw))); errno != 0 {

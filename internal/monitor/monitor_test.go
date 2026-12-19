@@ -107,10 +107,87 @@ func TestCollectorAndRender(t *testing.T) {
 		t.Fatalf("unexpected core labels: %v", s.CoreLabels)
 	}
 
+	s.PastedText = "This demo runs on Apple Neural Engine with zero GPU usage."
 	frame := RenderFrame(s, []float64{0, 20, 75}, []float64{0, 0, 0}, []float64{1, 2, 2}, []float64{5, 8, 10}, 100, 28)
-	for _, want := range []string{"APPLE NEURAL ENGINE (ANE)", "75.0%", "400 jobs/s", "vane-dictate GPU fds: 0", "5.4 W", "running purely on apple neural engine"} {
+	for _, want := range []string{
+		"APPLE NEURAL ENGINE (ANE)",
+		"75.0%",
+		"400 jobs/s",
+		"vane-dictate GPU fds: 0",
+		"5.4 W",
+		"PASTED TEXT",
+		"This demo runs on Apple Neural Engine",
+		"running purely on apple neural engine",
+	} {
 		if !strings.Contains(frame, want) {
 			t.Fatalf("rendered frame missing %q", want)
 		}
+	}
+}
+
+func TestInputParserBracketedPasteAndCtrlKeys(t *testing.T) {
+	var p inputParser
+
+	// Bracketed paste with 'm', 'q', CR/LF, and Polish UTF-8 split byte-by-byte
+	// must produce one inputPaste event and zero quit/switch events.
+	payload := "\x1b[200~Make sure quiet mode works: Proszę zablokować moją kartę.\r\n\x1b[201~"
+	var events []inputEvent
+	for i := 0; i < len(payload); i++ {
+		events = append(events, p.Feed([]byte{payload[i]})...)
+	}
+	if len(events) != 1 || events[0].kind != inputPaste {
+		t.Fatalf("expected 1 inputPaste event, got %+v", events)
+	}
+	if !strings.Contains(events[0].text, "Make sure quiet mode works") || !strings.Contains(events[0].text, "moją kartę.") {
+		t.Fatalf("unexpected paste text: %q", events[0].text)
+	}
+
+	// Plain 'm' and 'q' outside bracketed paste must be treated as text, not commands.
+	evs := p.Feed([]byte("mqMQ"))
+	if len(evs) != 4 {
+		t.Fatalf("expected 4 text events, got %+v", evs)
+	}
+	for _, ev := range evs {
+		if ev.kind != inputText {
+			t.Fatalf("plain letter triggered command: %+v", ev)
+		}
+	}
+
+	// Ctrl+M (0x0d) and Kitty CSI-u Ctrl+M trigger model switch.
+	evs = p.Feed([]byte{0x0d})
+	if len(evs) != 1 || evs[0].kind != inputSwitchModel {
+		t.Fatalf("Ctrl+M (0x0d) got %+v, want inputSwitchModel", evs)
+	}
+	evs = p.Feed([]byte("\x1b[109;5u"))
+	if len(evs) != 1 || evs[0].kind != inputSwitchModel {
+		t.Fatalf("Kitty Ctrl+M got %+v, want inputSwitchModel", evs)
+	}
+
+	// Ctrl+U clears pasted text; Ctrl+Q and Ctrl+C quit.
+	evs = p.Feed([]byte{0x15, 0x11, 0x03})
+	if len(evs) != 3 || evs[0].kind != inputClearPaste || evs[1].kind != inputQuit || evs[2].kind != inputQuit {
+		t.Fatalf("unexpected control events: %+v", evs)
+	}
+}
+
+func TestLayoutRowsAndWrapText(t *testing.T) {
+	for _, h := range []int{20, 24, 28, 36, 48} {
+		ane, gpu, cpu, paste := layoutRows(h)
+		total := 14 + ane + gpu + cpu + paste
+		if total > h {
+			t.Fatalf("height=%d overflowed: total=%d (ane=%d gpu=%d cpu=%d paste=%d)", h, total, ane, gpu, cpu, paste)
+		}
+		if paste < 2 {
+			t.Fatalf("height=%d pasteRows=%d < 2", h, paste)
+		}
+	}
+
+	joined := appendPastedText("First sentence.", "Second sentence.")
+	if joined != "First sentence. Second sentence." {
+		t.Fatalf("appendPastedText = %q", joined)
+	}
+	wrapped := wrapText("one two three four five", 10)
+	if len(wrapped) < 2 {
+		t.Fatalf("expected wrapping at width 10, got %v", wrapped)
 	}
 }
