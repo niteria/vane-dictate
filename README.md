@@ -1,5 +1,11 @@
 # vane-dictate
 
+---
+
+![vane-dictate live dictation demo on Apple Silicon Linux](assets/demo.webp)
+
+---
+
 Local, zero-subscription voice dictation daemon for Linux on Apple Silicon (MacBook Neo H17 / M-series), bundling pure-Go Parakeet, Whisper, and Moonshine inference engines built directly on [vane](https://github.com/aurora-silicon/vane)'s Go ANE SDK (`pkg/ane`, `pkg/fp16`).
 
 ## Features
