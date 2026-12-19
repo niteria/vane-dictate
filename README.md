@@ -1,6 +1,6 @@
 # vane-dictate
 
-![vane-dictate live dictation demo on Apple Silicon Linux](assets/demo.webp)
+[![vane-dictate live dictation demo on Apple Silicon Linux](assets/demo.webp)](https://x.com/niteria/status/2134380122098864247)
 
 ---
 
