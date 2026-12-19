@@ -1,7 +1,5 @@
 # vane-dictate
 
----
-
 ![vane-dictate live dictation demo on Apple Silicon Linux](assets/demo.webp)
 
 ---
